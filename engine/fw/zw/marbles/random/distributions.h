@@ -47,6 +47,39 @@ const size_t kNumBiasValues = 5;
 const size_t kNumRangeValues = 9;
 const float kIcdfTableSize = 128.0f;
 
+// Zwerven: when the uniform value is exactly 1.0 (a random word at the very top of its range), Interpolate() reads
+// one entry past the end of an inverse-cdf table (with a tiny weight). On the module, and in a build that keeps the
+// tables in the order resources.cc defines them, that entry is the first one of the next table. Zwerven reads that
+// entry explicitly, so the result is the same on every computer instead of depending on where the build put the
+// tables. (After the last table the table's own last entry is used.)
+inline const float* NextIcdfTableInMemory(const float* table) {
+  static const float* const kOrder[] = {
+    dist_icdf_0_0, dist_icdf_0_1, dist_icdf_0_2, dist_icdf_0_3, dist_icdf_0_4, dist_icdf_0_5, dist_icdf_0_6, dist_icdf_0_7, dist_icdf_0_8, dist_icdf_1_0, dist_icdf_1_1, dist_icdf_1_2, dist_icdf_1_3, dist_icdf_1_4, dist_icdf_1_5, dist_icdf_1_6, dist_icdf_1_7, dist_icdf_1_8, dist_icdf_2_0, dist_icdf_2_1, dist_icdf_2_2, dist_icdf_2_3, dist_icdf_2_4, dist_icdf_2_5, dist_icdf_2_6, dist_icdf_2_7, dist_icdf_2_8, dist_icdf_3_0, dist_icdf_3_1, dist_icdf_3_2, dist_icdf_3_3, dist_icdf_3_4, dist_icdf_3_5, dist_icdf_3_6, dist_icdf_3_7, dist_icdf_3_8, dist_icdf_4_0, dist_icdf_4_1, dist_icdf_4_2, dist_icdf_4_3, dist_icdf_4_4, dist_icdf_4_5, dist_icdf_4_6, dist_icdf_4_7, dist_icdf_4_8
+  };
+  const size_t n = sizeof(kOrder) / sizeof(kOrder[0]);
+  for (size_t i = 0; i + 1 < n; ++i) {
+    if (kOrder[i] == table) return kOrder[i + 1];
+  }
+  return NULL;
+}
+
+inline float IcdfInterpolate(const float* table, size_t offset, float index, float size) {
+  const size_t kTableSize = DIST_ICDF_0_0_SIZE;
+  index *= size;
+  MAKE_INTEGRAL_FRACTIONAL(index)
+  const size_t k = offset + static_cast<size_t>(index_integral);
+  float a, b;
+  if (k + 1 < kTableSize) {
+    a = table[k];
+    b = table[k + 1];
+  } else {
+    const float* next = NextIcdfTableInMemory(table);
+    a = k < kTableSize ? table[k] : (next ? next[k - kTableSize] : table[kTableSize - 1]);
+    b = next ? next[k + 1 - kTableSize] : table[kTableSize - 1];
+  }
+  return a + (b - a) * index_fractional;
+}
+
 // Generates samples from beta distribution, from uniformly distributed samples.
 // For higher throughput, uses pre-computed tables of inverse cdfs.
 inline float BetaDistributionSample(float uniform, float spread, float bias) {
@@ -76,20 +109,20 @@ inline float BetaDistributionSample(float uniform, float spread, float bias) {
     uniform = (uniform - 0.95f) * 20.0f;
   }
   
-  float x1y1 = zwstmlib::Interpolate(
-      distributions_table[cell] + offset,
+  float x1y1 = IcdfInterpolate(  // Zwerven: was Interpolate (see above)
+      distributions_table[cell], offset,
       uniform,
       kIcdfTableSize);
-  float x2y1 = zwstmlib::Interpolate(
-      distributions_table[cell + 1] + offset,
+  float x2y1 = IcdfInterpolate(  // Zwerven: was Interpolate (see above)
+      distributions_table[cell + 1], offset,
       uniform,
       kIcdfTableSize);
-  float x1y2 = zwstmlib::Interpolate(
-      distributions_table[cell + kNumRangeValues + 1] + offset,
+  float x1y2 = IcdfInterpolate(  // Zwerven: was Interpolate (see above)
+      distributions_table[cell + kNumRangeValues + 1], offset,
       uniform,
       kIcdfTableSize);
-  float x2y2 = zwstmlib::Interpolate(
-      distributions_table[cell + kNumRangeValues + 2] + offset,
+  float x2y2 = IcdfInterpolate(  // Zwerven: was Interpolate (see above)
+      distributions_table[cell + kNumRangeValues + 2], offset,
       uniform,
       kIcdfTableSize);
       

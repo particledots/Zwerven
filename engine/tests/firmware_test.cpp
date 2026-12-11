@@ -276,20 +276,27 @@ static int runCompare (int run, std::mt19937& rng, int scale)
                 {
                     if (firstKind < 0)
                     {
+                        if (getenv ("ZW_DEBUG"))
+                            for (int k = 0; k < kBlockTicks; ++k)
+                                std::printf ("  tick %d: phases %.9g %.9g %.9g %.9g  out %g / %g\n", k, ref.phaseSeen[k][0], ref.phaseSeen[k][1],
+                                             ref.phaseSeen[k][2], ref.phaseSeen[k][3], rv[k][c], o.voltage[k][c]);
                         firstKind = 10 + c;
                         refValue = rv[i][c];
                         engValue = o.voltage[i][c];
-                        pastTable = ref.phaseSeen[i][c] >= 1.0f;
+                        // Out of every possible range (or not a number): the firmware read past one of its tables
+                        const float lo = c < 3 && p.xRange != 2 ? -1.0f : -6.0f, hi = c < 3 && p.xRange == 0 ? 3.0f : 6.0f;
+                        pastTable = ref.phaseSeen[i][c] >= 1.0f || ! std::isfinite (rv[i][c]) || rv[i][c] < lo || rv[i][c] > hi;
                     }
                     ++mismatches;
                 }
         }
         if (mismatches != 0 && pastTable)
         {
-            // The firmware's lag curve reads one entry past the end of lut_raised_cosine when its clock phase reaches
-            // 1.0 or a hair more, so the unchanged firmware's result depends on what the compiler put after the array
-            // (in the Linux build it matches; on the Mac it does not). Zwerven takes the curve's end value there.
-            // Such a run is compared up to that tick.
+            // The firmware reads one entry past the end of a table in two rare cases: its lag curve when the clock
+            // phase reaches 1.0, and its inverse-cdf tables when a random value is exactly 1.0. The unchanged
+            // firmware's result then depends on what the compiler put after the array (in the Linux build: the next
+            // table, which Zwerven reads explicitly; in the Mac build: something else). Such a run is compared up to
+            // that tick and reported.
             ++readPastTable;
             if (readPastTable <= 3)
                 std::printf ("  note: run %d (seed %u, model %d): the firmware read past its lag table at tick %lld "

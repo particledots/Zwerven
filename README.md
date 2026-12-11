@@ -185,7 +185,9 @@ firmware in the tests. Changes inside, each marked "Zwerven:": 38 scale slots in
 clock moved into its own function and, in Sync, the clock ramp comes from Logic's song position instead of the clock
 follower; the Deja Vu loop can be saved and put back; read-outs for the panel and the notes; at the end of a ramp the
 lag curve takes the curve's end value where the firmware reads one entry past its table (its result there depends on
-whatever is stored after the table); Y's quantizer keeps whole volts
+whatever is stored after the table); when a random value is exactly 1.0 the inverse-cdf tables are read one
+entry past their end, and Zwerven reads that entry from the next table explicitly (as the tables lie in memory in
+resources.cc order), so the result is the same on every computer; Y's quantizer keeps whole volts
 where the firmware reads past the end of an array (garbage on the module). Everything around it (controls, transport,
 notes, CC, scales beyond the firmware's 6, the panel) is new code.
 
