@@ -9,7 +9,9 @@
 - No new controls. Sounds made with 0.1.0 are unchanged (checked against a frozen copy of the 0.1.0 engine). One
   exception: a project where "Notes (M2)", "Your Notes (M2)" or a Learned scale had been picked from Logic's own
   controls view now acts on it.
-- Not yet tested in Logic.
+- Tested in Logic on 2026-12-11 on the Intel Mac (Bryn: "works"; Input Notes, Your Notes clock and shift register,
+  Learn into Learned 1 and kept after save/reopen, nothing left sounding after Stop). CI run 48786073813: every job
+  green.
 
 ## 0.1.0 — first build (milestone 1)
 

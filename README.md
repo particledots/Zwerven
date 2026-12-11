@@ -9,8 +9,18 @@ It is a port of the open-source firmware of **Mutable Instruments Marbles**, a r
 Gillet"). **The code has been changed** (see "What was changed"). Zwerven is **not affiliated with Mutable
 Instruments** and does not use their names, logo or artwork.
 
-Status: **version 0.2.0 (milestone 2 of 2, notes in) is built and not yet tested in Logic.** Version 0.1.0
-(milestone 1) was tested in Logic on 2026-12-11.
+Status: **version 0.2.0 (milestone 2 of 2, notes in) is finished: tested in Logic on 2026-12-11.** Both milestones are
+done; the plugin is complete as planned.
+
+Milestone 2 test result (Bryn, 2026-12-11, Intel Mac, macOS 12.7.8, Logic Pro 10.7.8): "works". The eight steps: Input
+Notes follows the keys played and the keys are not heard; Your Notes clock with the shift register (voice 1 the last
+note, voice 2 the one before, voice 3 the one before that); Input Random changes X only when a key is played; Learn
+counts keys, silences the pitched voices and fills Learned 1, which then plays only the learned notes; the Learned scale
+survives save, close and reopen; nothing hangs after Stop with a key held.
+CI (run 48786073813): engine tests 4,400 checks; firmware comparison 9,195,940 checks (1,536 runs, free clock) and
+3,357,559 checks (558 runs, song-position clock), 0 failures, also on Apple silicon; unchanged since 0.1.0: 164,471 MIDI
+events, 0 differences; stuck-note fuzz 216,000 blocks; mapper tests 14,070 checks; engine CPU 0.348 % of one core
+(limit 1 %); plugin-layer check 167,275 checks, 0 failures; auval succeeded; pluginval level 5 passed (AU and VST3).
 
 Milestone 1 test result (Bryn, 2026-12-11; the test list asked for both Macs, the M4 Mac mini with Logic 11.2.2 and the
 Intel Mac with Logic 10.7.8): "everything works as described". The eight steps: installs and loads in a MIDI FX slot
