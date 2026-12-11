@@ -1,0 +1,373 @@
+// The module's own firmware, run next to Zwerven's engine.
+//
+// firmware/ holds the UNCHANGED files of github.com/pichenettes/eurorack (commit f4cfa76, folder marbles: random/,
+// ramp/, resources) and of its stmlib submodule (commit e3bd7c9), Copyright 2012-2017 Emilie Gillet, MIT licence.
+// The reference below drives them the way Process() in marbles/marbles.cc does. Zwerven's Machine (engine/src)
+// drives its renamed copies (engine/fw) the same way. Both get the same settings, the same seeds and the same
+// changes of settings while running; every gate and every voltage of every tick must be exactly equal.
+//
+// Built twice: zwerven_firmware_test with the firmware's real clock follower (ramp_extractor), and
+// zwerven_firmware_sync_test with stub_sync/marbles/ramp/ramp_extractor.h in front, a stand-in that hands the
+// t generator the same song-position ramp Zwerven computes in Sync. In the first build the Sync runs check the
+// real clock follower against Zwerven's ramp for timing only (a few ticks; it predicts, Zwerven reads the position).
+
+#include <cmath>
+#include <algorithm>
+#include <cstdlib>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+#include "marbles/random/random_generator.h"
+#include "marbles/random/random_stream.h"
+#include "marbles/random/t_generator.h"
+#include "marbles/random/x_y_generator.h"
+
+#include "zwerven/Machine.h"
+#include "zwerven/Scales.h"
+
+#ifdef ZWERVEN_STUB_SYNC
+namespace marbles { const float* g_stubRamp = nullptr; }
+#endif
+
+static long long checks = 0, failures = 0;
+#define CHECK(cond, ...)                                              \
+    do { ++checks; if (! (cond)) { ++failures; if (failures < 20) {   \
+        std::printf ("FAIL line %d: %s  ", __LINE__, #cond);          \
+        std::printf (__VA_ARGS__); std::printf ("\n"); } } } while (0)
+
+using zwerven::MachineParams;
+using zwerven::kBlockTicks;
+
+// ------------------------------------------------------------------------------------------------ the reference
+// The glue of marbles.cc Process(), with the firmware's classes. Knob reading, LEDs and scale recording left out.
+struct Reference
+{
+    marbles::RandomGenerator generator;
+    marbles::RandomStream stream;
+    marbles::TGenerator t;
+    marbles::XYGenerator xy;
+    marbles::GroupSettings x, y;
+    float rampBuffer[kBlockTicks * 4] {};
+    bool gates[kBlockTicks * 2] {};
+    float voltages[kBlockTicks * 4] {};
+    int slotOfScale = 0;            // the firmware has 6 scale slots: scales from 6 on are loaded into slot 0
+
+    void init (unsigned seed, int scale)
+    {
+        generator.Init (seed);
+        stream.Init (&generator);
+        t.Init (&stream, 32000.0f);
+        xy.Init (&stream, 32000.0f);
+        for (int i = 0; i < 6; ++i) load (i, i);
+        slotOfScale = scale;
+        if (scale >= 6) { load (0, scale); slotOfScale = 0; }
+    }
+    void load (int slot, int scale)
+    {
+        const auto d = zwerven::factoryScale (scale);
+        marbles::Scale s {};
+        s.base_interval = d.baseInterval;
+        s.num_degrees = d.numDegrees;
+        for (int i = 0; i < marbles::kMaxDegrees; ++i) { s.degree[i].voltage = d.voltage[i]; s.degree[i].weight = d.weight[i]; }
+        xy.LoadScale (slot, s);
+    }
+
+    // gate flags for the t clock input (real clock follower), or nullptr
+    void process (const MachineParams& p, bool reset, const stmlib::GateFlags* tClock, const float* stubRamp,
+                  bool gateOut[kBlockTicks][3], float vOut[kBlockTicks][4], float picked[3])
+    {
+        using namespace marbles;
+        using namespace stmlib;
+        static const Ratio y_divider_ratios[] = {
+            { 1, 64 }, { 1, 48 }, { 1, 32 }, { 1, 24 }, { 1, 16 }, { 1, 12 },
+            { 1, 8 }, { 1, 6 }, { 1, 4 }, { 1, 3 }, { 1, 2 }, { 1, 1 },
+        };
+        float deja_vu = p.dejaVu;
+        if (deja_vu < 0.47f) {
+            deja_vu *= 1.06382978723f;
+        } else if (deja_vu > 0.53f) {
+            deja_vu = 0.5f + (deja_vu - 0.53f) * 1.06382978723f;
+        } else {
+            deja_vu = 0.5f;
+        }
+        Ramps ramps;
+        ramps.master = &rampBuffer[0];
+        ramps.external = &rampBuffer[kBlockTicks];
+        ramps.slave[0] = &rampBuffer[kBlockTicks * 2];
+        ramps.slave[1] = &rampBuffer[kBlockTicks * 3];
+#ifdef ZWERVEN_STUB_SYNC
+        g_stubRamp = stubRamp;
+#else
+        (void) stubRamp;
+#endif
+        GateFlags low[kBlockTicks] = { GATE_FLAG_LOW, GATE_FLAG_LOW, GATE_FLAG_LOW, GATE_FLAG_LOW, GATE_FLAG_LOW };
+        bool t_section_reset = reset;
+        t.set_model (TGeneratorModel (p.tModel));
+        t.set_range (TGeneratorRange (p.tRange));
+        t.set_rate (p.tRate);
+        t.set_bias (p.tBias);
+        t.set_jitter (p.tJitter);
+        t.set_deja_vu (p.tDejaVu == 2 ? 0.5f : (p.tDejaVu == 1 ? deja_vu : 0.0f));
+        t.set_length (p.length);
+        t.set_pulse_width_mean (p.pwMean);
+        t.set_pulse_width_std (p.pwStd);
+        t.Process (p.sync, &t_section_reset, tClock != nullptr ? tClock : low, ramps, gates, kBlockTicks);
+
+        x.control_mode = ControlMode (p.xMode);
+        x.voltage_range = VoltageRange (p.xRange % 3);
+        x.register_mode = p.registerMode;
+        x.register_value = p.registerValue;
+        x.spread = p.xSpread;
+        x.bias = p.xBias;
+        x.steps = p.xSteps;
+        x.deja_vu = p.xDejaVu == 2 ? 0.5f : (p.xDejaVu == 1 ? deja_vu : 0.0f);
+        x.length = p.length;
+        x.ratio.p = 1;
+        x.ratio.q = 1;
+        y.control_mode = CONTROL_MODE_IDENTICAL;
+        y.voltage_range = VOLTAGE_RANGE_FULL;
+        y.register_mode = false;
+        y.register_value = 0.0f;
+        y.spread = p.ySpread;
+        y.bias = p.yBias;
+        y.steps = p.ySteps;
+        y.deja_vu = 0.0f;
+        y.length = 1;
+        y.ratio = y_divider_ratios[p.yDivider];
+        y.scale_index = x.scale_index = slotOfScale;
+        const ClockSource source = p.xClock == 1 ? CLOCK_SOURCE_INTERNAL_T1 : p.xClock == 2 ? CLOCK_SOURCE_INTERNAL_T2
+                                 : p.xClock == 3 ? CLOCK_SOURCE_INTERNAL_T3 : CLOCK_SOURCE_INTERNAL_T1_T2_T3;
+        bool x_section_reset = false;
+        x_section_reset |= t_section_reset;
+        xy.Process (source, x, y, &x_section_reset, low, ramps, voltages, kBlockTicks);
+
+        const float* v = voltages;
+        const bool* g = gates;
+        for (int i = 0; i < kBlockTicks; ++i)
+        {
+            for (int c = 0; c < 4; ++c) vOut[i][c] = *v++;
+            gateOut[i][0] = *g++;
+            gateOut[i][1] = ramps.master[i] < 0.5f;
+            gateOut[i][2] = *g++;
+        }
+        (void) picked;
+    }
+};
+
+// ------------------------------------------------------------------------------------------------ random settings
+static MachineParams randomParams (std::mt19937& rng, bool allowSync)
+{
+    std::uniform_real_distribution<float> u (0.0f, 1.0f);
+    auto pick = [&] (int n) { return (int) (rng() % (unsigned) n); };
+    MachineParams p;
+    p.tModel = pick (7);
+    p.tRange = pick (3);
+    p.tRate = u (rng) * 100.0f - 50.0f;
+    p.tBias = u (rng);
+    p.tJitter = pick (3) == 0 ? 0.0f : u (rng);
+    p.pwMean = u (rng);
+    p.pwStd = pick (2) == 0 ? 0.0f : u (rng);
+    p.tDejaVu = pick (3);
+    p.xDejaVu = pick (3);
+    p.dejaVu = pick (4) == 0 ? 0.5f : u (rng);
+    static const int lengths[12] = { 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16 };
+    p.length = lengths[pick (12)];
+    p.sync = allowSync && pick (2) == 0;
+    p.xSpread = u (rng);
+    p.xBias = u (rng);
+    p.xSteps = u (rng);
+    p.xMode = pick (3);
+    p.xRange = pick (3);
+    p.xClock = pick (4);
+    p.ySpread = u (rng);
+    p.yBias = u (rng);
+    // Y's quantizer has a single degree of weight 0; from the second position of Steps on, the firmware reads past
+    // the end of an array there (garbage on the module; Zwerven keeps whole volts). Compared up to the first position.
+    p.ySteps = u (rng) * 0.6f;
+    p.yDivider = pick (12);
+    // faster clocks so the runs are short but busy
+    if (! p.sync) p.tRate = 10.0f + u (rng) * 40.0f;
+    return p;
+}
+
+// Nudges a few continuous settings (as automation would), sometimes switches a menu.
+static void wiggle (MachineParams& p, std::mt19937& rng)
+{
+    std::uniform_real_distribution<float> d (-0.02f, 0.02f);
+    auto c01 = [] (float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); };
+    p.tBias = c01 (p.tBias + d (rng));
+    p.tJitter = c01 (p.tJitter + d (rng));
+    p.xSpread = c01 (p.xSpread + d (rng));
+    p.xBias = c01 (p.xBias + d (rng));
+    p.xSteps = c01 (p.xSteps + d (rng));
+    p.dejaVu = c01 (p.dejaVu + d (rng));
+    p.ySpread = c01 (p.ySpread + d (rng));
+    p.ySteps = std::min (0.6f, c01 (p.ySteps + d (rng)));
+    if (rng() % 50 == 0) p.tModel = (int) (rng() % 7);
+    if (rng() % 50 == 0) p.xMode = (int) (rng() % 3);
+    if (rng() % 80 == 0) p.tDejaVu = (int) (rng() % 3);
+    if (rng() % 80 == 0) p.xDejaVu = (int) (rng() % 3);
+    if (rng() % 80 == 0) p.xClock = (int) (rng() % 4);
+}
+
+// The song-position ramp, the way Zwerven computes it (Engine::syncRampAt), at a fixed tempo from beat 0.
+static float songRamp (long long tick, double bpm, const zwmarbles::Ratio& r)
+{
+    const double ppq = (double) tick * bpm / 60.0 / 32000.0;
+    const double q = r.q;
+    double tp = std::fmod (ppq, q);
+    double v = tp * ((double) r.p / q) * 0.9999;
+    v -= std::floor (v);
+    return (float) v;
+}
+
+static int runCompare (int run, std::mt19937& rng, int scale)
+{
+    const unsigned seed = 1 + (unsigned) (rng() % 9999);
+#ifdef ZWERVEN_STUB_SYNC
+    MachineParams p = randomParams (rng, true);
+    p.sync = true;
+#else
+    MachineParams p = randomParams (rng, false);
+#endif
+    p.scale = scale;
+    Reference ref;
+    ref.init (seed, scale);
+    zwerven::Machine eng;
+    eng.init (seed);
+    const double bpm = 60.0 + (double) (rng() % 120);
+
+    const int blocks = 4000 + (int) (rng() % 4000);
+    long long tick = 0;
+    int mismatches = 0;
+    for (int b = 0; b < blocks; ++b)
+    {
+        if (b % 97 == 96) wiggle (p, rng);
+        float ramp[kBlockTicks] {};
+        if (p.sync)
+        {
+            const auto r = eng.syncRatio (p);
+            for (int i = 0; i < kBlockTicks; ++i) ramp[i] = songRamp (tick + i, bpm, r);
+        }
+        bool rg[kBlockTicks][3];
+        float rv[kBlockTicks][4];
+        float rp[3];
+        ref.process (p, b == 0, nullptr, ramp, rg, rv, rp);
+        zwerven::MachineOutput o;
+        eng.process (p, ramp, b == 0, nullptr, o);
+        int firstKind = -1;
+        for (int i = 0; i < kBlockTicks; ++i)
+        {
+            for (int c = 0; c < 3; ++c)
+                if (rg[i][c] != o.gate[i][c]) { if (firstKind < 0) firstKind = c; ++mismatches; }
+            for (int c = 0; c < 4; ++c)
+                if (std::memcmp (&rv[i][c], &o.voltage[i][c], sizeof (float)) != 0)
+                {
+                    if (firstKind < 0) { firstKind = 10 + c; if (getenv ("ZW_DEBUG")) std::printf ("  v%d ref %.6f eng %.6f\n", c, rv[i][c], o.voltage[i][c]); }
+                    ++mismatches;
+                }
+        }
+        if (mismatches && getenv ("ZW_DEBUG")) std::printf ("  first difference: %s %d\n", firstKind < 10 ? "gate" : "voltage", firstKind % 10);
+        CHECK (mismatches == 0, "run %d (seed %u, scale %d, model %d, sync %d) differs at tick %lld", run, seed, scale,
+               p.tModel, (int) p.sync, tick);
+        if (mismatches != 0) return 1;
+        tick += kBlockTicks;
+    }
+    return 0;
+}
+
+#ifndef ZWERVEN_STUB_SYNC
+// The real clock follower, fed quarter-note pulses at a steady tempo, against Zwerven's song-position ramp: the t2
+// ticks must land within a few milliseconds once the follower has locked (8 beats).
+static void testClockFollowerTiming()
+{
+    std::mt19937 rng (77);
+    for (int run = 0; run < 40; ++run)
+    {
+        MachineParams p;
+        p.sync = true;
+        p.tJitter = 0.0f;
+        p.tRange = (int) (rng() % 3);
+        p.tRate = ((float) (rng() % 9) / 8.0f - 0.5f) * 96.0f / 1.05f;     // the middle of one of the 9 ratio bands
+        const double bpm = 80.0 + (double) (rng() % 80);
+        Reference ref;
+        ref.init (5, 0);
+        zwerven::Machine eng;
+        eng.init (5);
+        const double ticksPerBeat = 32000.0 * 60.0 / bpm;
+        std::vector<long long> refTicks, engTicks;
+        bool rPrev = false, ePrev = false;
+        const long long total = (long long) (ticksPerBeat * 40);
+        for (long long tick = 0; tick < total; tick += kBlockTicks)
+        {
+            stmlib::GateFlags flags[kBlockTicks];
+            for (int i = 0; i < kBlockTicks; ++i)
+            {
+                const auto t0 = tick + i;
+                const bool high = std::fmod ((double) t0, ticksPerBeat) < ticksPerBeat * 0.5;
+                const bool was = std::fmod ((double) (t0 - 1), ticksPerBeat) < ticksPerBeat * 0.5 && t0 > 0;
+                flags[i] = stmlib::ExtractGateFlags (was ? stmlib::GATE_FLAG_HIGH : stmlib::GATE_FLAG_LOW, high);
+            }
+            float ramp[kBlockTicks];
+            const auto r = eng.syncRatio (p);
+            for (int i = 0; i < kBlockTicks; ++i) ramp[i] = songRamp (tick + i, bpm, r);
+            bool rg[kBlockTicks][3];
+            float rv[kBlockTicks][4];
+            float rp[3];
+            ref.process (p, false, flags, nullptr, rg, rv, rp);
+            zwerven::MachineOutput o;
+            eng.process (p, ramp, false, nullptr, o);
+            for (int i = 0; i < kBlockTicks; ++i)
+            {
+                if (rg[i][1] && ! rPrev && (double) (tick + i) > ticksPerBeat * 8) refTicks.push_back (tick + i);
+                if (o.gate[i][1] && ! ePrev && (double) (tick + i) > ticksPerBeat * 8) engTicks.push_back (tick + i);
+                rPrev = rg[i][1];
+                ePrev = o.gate[i][1];
+            }
+        }
+        // Every t2 tick of Zwerven (away from the ends of the window) has one of the clock follower's within 3 ms.
+        long long worst = 0;
+        int compared = 0;
+        const double period = ticksPerBeat * (double) eng.syncRatio (p).q / (double) eng.syncRatio (p).p;
+        for (const long long e : engTicks)
+        {
+            if ((double) e < ticksPerBeat * 8 + period || (double) e > (double) total - period) continue;
+            long long best = 1LL << 40;
+            for (const long long r : refTicks) best = std::min (best, std::llabs (r - e));
+            worst = std::max (worst, best);
+            ++compared;
+        }
+        CHECK (worst <= 96, "run %d (bpm %.0f, range %d): clock follower and song position %lld ticks apart", run, bpm,
+               p.tRange, worst);
+        CHECK (compared > 0 || period > ticksPerBeat * 8, "run %d compared nothing", run);
+    }
+}
+#endif
+
+int main()
+{
+    std::mt19937 rng (20261210);
+    int runs = 0;
+#ifdef ZWERVEN_STUB_SYNC
+    const int perScale = 12;
+#else
+    const int perScale = 24;
+#endif
+    for (int scale = 0; scale < zwerven::kFirstLearnedScale; ++scale)
+        for (int k = 0; k < perScale; ++k)
+        {
+            runCompare (runs, rng, scale);
+            ++runs;
+        }
+#ifndef ZWERVEN_STUB_SYNC
+    testClockFollowerTiming();
+    std::printf ("firmware tests: %lld checks, %lld failures (%d runs against the unchanged firmware, free clock; "
+                 "clock follower timing)\n", checks, failures, runs);
+#else
+    std::printf ("firmware sync tests: %lld checks, %lld failures (%d runs against the unchanged firmware, song-position "
+                 "clock)\n", checks, failures, runs);
+#endif
+    return failures == 0 ? 0 : 1;
+}

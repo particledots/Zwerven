@@ -1,0 +1,260 @@
+name: Build Zwerven
+
+# Runs automatically every time code is pushed, and can also be started by hand
+# from the Actions tab ("Run workflow"). Every job must be green: nothing here is allowed to fail quietly.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  engine-test:
+    name: Engine self-test and firmware comparison
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run the engine tests
+        run: |
+          set +e
+          ( cmake -S . -B build-test -DZWERVEN_BUILD_PLUGIN=OFF -DCMAKE_BUILD_TYPE=Release \
+            && cmake --build build-test -j 4 \
+            && ctest --test-dir build-test --output-on-failure -V ) > engine-test.log 2>&1
+          code=$?
+          tail -n 40 engine-test.log
+          # Results are also written as annotations (shown on the run page and readable through the API).
+          grep -hoE "::(notice|error) title=engine[^:]*::.*" engine-test.log | head -20
+          if [ $code -ne 0 ]; then
+            echo "::error::ENGINE-TEST: failed (exit code $code)"
+            grep -E "error:|FAIL" engine-test.log | head -15 | while IFS= read -r line; do echo "::error::ENGINE-TEST: $line"; done
+            exit 1
+          fi
+          for key in 'engine tests:' 'firmware tests:' 'firmware sync tests:' 'mapper tests:' 'stuck-note fuzz' 'speed:'; do
+            line=$(grep -h "$key" engine-test.log | head -n 1 | sed 's/^[0-9]*: *//')
+            [ -n "$line" ] && echo "::notice::ENGINE-TEST: $line"
+          done
+          grep -q "mapper tests: .* all checks passed" engine-test.log || { echo "::error::MAPPER-TEST: no pass line found"; exit 1; }
+          grep -q "firmware sync tests: .* 0 failures" engine-test.log || { echo "::error::FIRMWARE-TEST: no pass line found"; exit 1; }
+
+  plugin-check:
+    name: Plugin-layer check (no host)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run ZwervenCheck
+        run: |
+          set +e
+          ( sudo apt-get update \
+            && sudo apt-get install -y libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxext-dev \
+                 libfreetype-dev libfontconfig1-dev libgl1-mesa-dev \
+            && cmake -S . -B build-check -DZWERVEN_BUILD_PLUGIN=OFF -DZWERVEN_BUILD_CHECK=ON -DCMAKE_BUILD_TYPE=Release \
+            && cmake --build build-check --target ZwervenCheck -j 4 \
+            && BIN=$(find build-check -type f -name ZwervenCheck -perm -u+x | head -n 1) \
+            && echo "running $BIN" && "$BIN" ) > plugin-check.log 2>&1
+          code=$?
+          tail -n 30 plugin-check.log
+          grep -hE "^::notice" plugin-check.log
+          if [ $code -ne 0 ]; then
+            echo "::error::PLUGIN-CHECK: failed (exit code $code)"
+            grep -E "error:|FAIL|plugin checks:" plugin-check.log | head -15 | while IFS= read -r line; do echo "::error::PLUGIN-CHECK: $line"; done
+            exit 1
+          fi
+          echo "::notice::PLUGIN-CHECK: $(grep -h 'plugin checks:' plugin-check.log | head -n 1)"
+          grep -h 'stuck-note fuzz' plugin-check.log | while IFS= read -r line; do echo "::notice::PLUGIN-CHECK: $line"; done
+          BIN=$(find build-check -type f -name ZwervenCheck -perm -u+x | head -n 1)
+          "$BIN" --snapshot panel-pictures > /dev/null || { echo "::error::PLUGIN-CHECK: could not draw the panel pictures"; exit 1; }
+
+      - name: Upload the panel pictures
+        uses: actions/upload-artifact@v4
+        with:
+          name: Zwerven-panel-pictures
+          path: panel-pictures/*.png
+          if-no-files-found: error
+
+  build-macos:
+    name: Build AU + VST3 (macOS)
+    runs-on: macos-26     # Apple silicon runner
+    permissions:
+      contents: write     # only to put the finished package into a private draft release (last step)
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: |
+          set +e
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release > configure.log 2>&1; code=$?
+          tail -n 20 configure.log
+          if [ $code -ne 0 ]; then
+            echo "::error::CONFIGURE: failed (exit code $code)"
+            grep -iE "error" configure.log | head -10 | while IFS= read -r line; do echo "::error::CONFIGURE: $line"; done
+            exit 1
+          fi
+
+      - name: Build AU and VST3
+        run: |
+          set +e
+          cmake --build build --config Release --target Zwerven_AU Zwerven_VST3 -j 4 > build.log 2>&1; code=$?
+          tail -n 30 build.log
+          if [ $code -ne 0 ]; then
+            echo "::error::BUILD: failed (exit code $code)"
+            grep -E "error:|Error " build.log | head -15 | while IFS= read -r line; do echo "::error::BUILD: $line"; done
+            exit 1
+          fi
+          echo "::notice::BUILD: AU and VST3 compiled"
+
+      - name: Engine tests on Apple silicon
+        run: |
+          set +e
+          cmake --build build --config Release --target zwerven_engine_test zwerven_firmware_test zwerven_firmware_sync_test zwerven_ccdump -j 4 > enginemac.log 2>&1 \
+            && ctest --test-dir build --output-on-failure -V >> enginemac.log 2>&1
+          code=$?
+          tail -n 20 enginemac.log
+          if [ $code -ne 0 ]; then
+            echo "::error::ENGINE-TEST (macOS): failed (exit code $code)"
+            grep -E "error|FAIL" enginemac.log | head -15 | while IFS= read -r line; do echo "::error::ENGINE-TEST (macOS): $line"; done
+            exit 1
+          fi
+          echo "::notice::ENGINE-TEST (macOS): passed"
+
+      - name: Locate the built plugins
+        id: find
+        run: |
+          AU=$(find build -type d -name "Zwerven.component" | head -n 1)
+          VST3=$(find build -type d -name "Zwerven.vst3" | head -n 1)
+          echo "AU:   $AU"
+          echo "VST3: $VST3"
+          test -n "$AU"   || { echo "::error::AU bundle not found";   exit 1; }
+          test -n "$VST3" || { echo "::error::VST3 bundle not found"; exit 1; }
+          echo "au=$AU"     >> "$GITHUB_OUTPUT"
+          echo "vst3=$VST3" >> "$GITHUB_OUTPUT"
+
+      - name: Check the build is universal (Apple Silicon + Intel) and runs from macOS 11
+        run: |
+          for b in "${{ steps.find.outputs.au }}" "${{ steps.find.outputs.vst3 }}"; do
+            bin="$b/Contents/MacOS/Zwerven"
+            lipo "$bin" -verify_arch arm64 x86_64 || { echo "::error::ARCHS: $(lipo -archs "$bin")"; exit 1; }
+            echo "::notice::ARCHS $(basename "$b"): $(lipo -archs "$bin"), minimum macOS $(otool -l "$bin" | grep -m1 -A3 LC_BUILD_VERSION | awk '/minos/{print $2}')"
+          done
+
+      - name: Sign (ad-hoc, so Apple Silicon Macs will load it)
+        run: |
+          codesign --force --deep --sign - "${{ steps.find.outputs.au }}"
+          codesign --force --deep --sign - "${{ steps.find.outputs.vst3 }}"
+          codesign --verify --deep --strict --verbose=2 "${{ steps.find.outputs.au }}"
+          codesign --verify --deep --strict --verbose=2 "${{ steps.find.outputs.vst3 }}"
+
+      - name: Apple's AU validator (auval)
+        run: |
+          set +e
+          mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
+          cp -R "${{ steps.find.outputs.au }}" "$HOME/Library/Audio/Plug-Ins/Components/"
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          sleep 3
+          auval -v aumi Zwrv Pdot > auval.log 2>&1; code=$?
+          tail -n 20 auval.log
+          if [ $code -eq 0 ] && grep -q "AU VALIDATION SUCCEEDED" auval.log; then
+            echo "::notice::AUVAL: AU VALIDATION SUCCEEDED"
+            grep -m1 -E "NAME:" auval.log | while IFS= read -r line; do echo "::notice::AUVAL: $line"; done
+          else
+            echo "::error::AUVAL: did not succeed (auval exit code $code)"
+            grep -iE "fail|error|cannot|not found" auval.log | head -8 | while IFS= read -r line; do echo "::error::AUVAL: $line"; done
+            exit 1
+          fi
+
+      # pluginval (Tracktion's open-source plugin validator) checks the AU and the VST3 the way hosts use them: loading,
+      # parameters, saving and restoring state, different buffer sizes and sample rates.
+      - name: pluginval (AU and VST3)
+        timeout-minutes: 20
+        run: |
+          set +e
+          curl -sSL --retry 3 -o pluginval.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip
+          unzip -q -o pluginval.zip -d pluginval-bin
+          PV="$(find pluginval-bin -type f -name pluginval -perm -u+x | head -n 1)"
+          test -n "$PV" || { echo "::error::PLUGINVAL: could not download pluginval"; exit 1; }
+          "$PV" --version 2>&1 | head -n 1 | while IFS= read -r line; do echo "::notice::PLUGINVAL version: $line"; done
+          failed=0
+          for kind in AU VST3; do
+            if [ "$kind" = "AU" ]; then TARGET="$HOME/Library/Audio/Plug-Ins/Components/Zwerven.component"; else TARGET="${{ steps.find.outputs.vst3 }}"; fi
+            "$PV" --strictness-level 5 "$TARGET" > "pluginval-$kind.log" 2>&1; code=$?
+            tail -n 25 "pluginval-$kind.log"
+            if [ $code -eq 0 ]; then
+              echo "::notice::PLUGINVAL $kind: passed at strictness level 5"
+            else
+              failed=1
+              echo "::error::PLUGINVAL $kind: failed (exit code $code)"
+              grep -iE "fail|error|crash|assert" "pluginval-$kind.log" | head -12 | while IFS= read -r line; do echo "::error::PLUGINVAL $kind: $line"; done
+            fi
+          done
+          exit $failed
+
+      - name: Package
+        run: |
+          mkdir -p Zwerven-macOS
+          cp -R "${{ steps.find.outputs.au }}"   Zwerven-macOS/
+          cp -R "${{ steps.find.outputs.vst3 }}" Zwerven-macOS/
+          cp auval.log pluginval-AU.log pluginval-VST3.log Zwerven-macOS/
+          cp LICENSE plugin/Fonts/OFL-Marcellus.txt plugin/Fonts/OFL-SpaceGrotesk.txt Zwerven-macOS/
+          cat > Zwerven-macOS/INSTALL.txt <<'TXT'
+          Zwerven: random gates and notes, a MIDI effect for Logic Pro.
+
+          EASY INSTALL (Logic, Audio Unit): double-click Install-Unofficial-Plugin.command in this folder.
+          It asks for your Mac password once. If macOS refuses to open it, right-click it and choose Open
+          (on macOS Sequoia or Tahoe: System Settings > Privacy & Security > Open Anyway).
+
+          Then, in Logic: on a Software Instrument track (any instrument), click an empty MIDI FX slot (above the
+          instrument) > Audio Units > particledots > Zwerven. Press play: you hear a random melody in C major.
+          If it is not listed: Logic Pro > Settings > Plug-in Manager > Reset & Rescan Selection.
+
+          MODULATION (optional): Zwerven sends Y (and X1-X3 if you switch them on) as 14-bit MIDI CC on channel 6:
+          Y CC 20/52, X1 CC 21/53, X2 CC 22/54, X3 CC 23/55. To let them move knobs, put Scripter in the MIDI FX
+          slot below Zwerven, open its editor, paste "Zwerven Mapper (paste into Scripter).txt", Run Script, and
+          save it as a preset called "Zwerven Mapper". Then pick a source and "Learn plug-in parameter" per lane.
+          TWO PLUGINS ON ONE TRACK must send their CC on different MIDI channels (Zwerven: CC OUT > CHANNEL; the
+          mapper's "Zwerven MIDI channel" must match). Order the MIDI FX slots: the plugins first, then their mappers.
+
+          BY HAND instead:
+          1. Open Terminal and run:   xattr -dr com.apple.quarantine ~/Downloads/Zwerven-macOS
+          2. Copy "Zwerven.component" to  ~/Library/Audio/Plug-Ins/Components/
+             Copy "Zwerven.vst3"      to  ~/Library/Audio/Plug-Ins/VST3/
+
+          Licence: MIT (see LICENSE). Source code: https://github.com/particledots/Zwerven
+          Ported from the open-source firmware of Mutable Instruments Marbles by Emilie Gillet (MIT licence), and
+          changed. Not affiliated with Mutable Instruments.
+          TXT
+          echo "Built from commit $GITHUB_SHA" >> Zwerven-macOS/INSTALL.txt
+          cp tools/mapper/Zwerven-Mapper.js "Zwerven-macOS/Zwerven Mapper (paste into Scripter).txt"
+          [ -f "Zwerven-macOS/Zwerven Mapper (paste into Scripter).txt" ] || { echo "::error::PACKAGE missing the mapper"; exit 1; }
+          # Easy installer for Logic (double-click; same file in every plugin)
+          cp tools/install/Install-Unofficial-Plugin.command Zwerven-macOS/
+          chmod +x Zwerven-macOS/Install-Unofficial-Plugin.command
+          [ -x Zwerven-macOS/Install-Unofficial-Plugin.command ] || { echo "::error::PACKAGE missing Install-Unofficial-Plugin.command"; exit 1; }
+          ditto -c -k --keepParent Zwerven-macOS Zwerven-macOS.zip
+          ls -l Zwerven-macOS Zwerven-macOS.zip
+          # Package contents are also written as annotations (readable through the API).
+          unzip -Z Zwerven-macOS.zip | grep -E "Install-Unofficial|INSTALL.txt|LICENSE|Mapper|auval.log|Contents/MacOS/Zwerven$" | while IFS= read -r line; do echo "::notice::ZIP: $line"; done
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: Zwerven-macOS
+          path: Zwerven-macOS.zip
+          if-no-files-found: error
+
+      # A second way to get the package, besides the Actions page: a private DRAFT release (only people with
+      # access to the repo can see it) holding the same zip. Older drafts of this kind are removed first.
+      # A failure here never fails the build.
+      - name: Private draft release with the package
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[] | select(.draft and (.name | startswith("Zwerven test build"))) | .id'); do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
+          done
+          gh release create "test-build-${GITHUB_RUN_NUMBER}" Zwerven-macOS.zip --draft --target "$GITHUB_SHA" \
+            --title "Zwerven test build ${GITHUB_RUN_NUMBER} (${GITHUB_SHA::7})" \
+            --notes "Same package as the Zwerven-macOS artifact of this run. Draft: not public."
+          echo "::notice::DRAFT-RELEASE: created test-build-${GITHUB_RUN_NUMBER}"

@@ -1,0 +1,46 @@
+0 clock v1 | t Clock | range 0.0000..1.0000 step 1.0000 | default 0.0000 | choices Sync;Free
+1 rate v1 | t Rate | range 0.0000..1.0000 step 0.0001 | default 0.6905
+2 range v1 | t Range | range 0.0000..2.0000 step 1.0000 | default 1.0000 | choices 1/4x;1x;4x
+3 model v1 | t Model | range 0.0000..6.0000 step 1.0000 | default 0.0000 | choices Coin Toss;Ratios;Drums;Two Coins;Fixed Ratio;Three States;Balanced
+4 tBias v1 | t Bias | range 0.0000..1.0000 step 0.0001 | default 0.5000
+5 jitter v1 | t Jitter | range 0.0000..1.0000 step 0.0001 | default 0.0000
+6 gateLength v1 | Gate Length | range 0.0000..1.0000 step 0.0001 | default 0.5000
+7 gateVary v1 | Gate Vary | range 0.0000..1.0000 step 0.0001 | default 0.0000
+8 dejaVu v1 | Deja Vu | range 0.0000..1.0000 step 0.0001 | default 0.2500
+9 loopLength v1 | Loop Length | range 0.0000..11.0000 step 1.0000 | default 7.0000 | choices 1;2;3;4;5;6;7;8;10;12;14;16
+10 tDejaVu v1 | t Deja Vu | range 0.0000..2.0000 step 1.0000 | default 0.0000 | choices Off;On;Lock
+11 xDejaVu v1 | X Deja Vu | range 0.0000..2.0000 step 1.0000 | default 0.0000 | choices Off;On;Lock
+12 xSpread v1 | X Spread | range 0.0000..1.0000 step 0.0001 | default 0.5000
+13 xBias v1 | X Bias | range 0.0000..1.0000 step 0.0001 | default 0.5000
+14 xSteps v1 | X Steps | range 0.0000..1.0000 step 0.0001 | default 0.7140
+15 xMode v1 | X Mode | range 0.0000..2.0000 step 1.0000 | default 0.0000 | choices Same;Bump;Tilt
+16 xRange v1 | X Range | range 0.0000..2.0000 step 1.0000 | default 0.0000 | choices 2 Octaves;5 Octaves;+-5 Octaves
+17 xClock v1 | X Clock | range 0.0000..4.0000 step 1.0000 | default 0.0000 | choices t1 · t2 · t3;All from t1;All from t2;All from t3;Your Notes (M2)
+18 scale v1 | Scale | range 0.0000..37.0000 step 1.0000 | default 0.0000 | choices C major (firmware 1);C minor (firmware 2);Pentatonic (firmware 3);Pelog (firmware 4);Raag Bhairav That (firmware 5);Raag Shri (firmware 6);Major (Ionian);Dorian;Phrygian;Lydian;Mixolydian;Aeolian (Natural Minor);Locrian;Harmonic Minor;Melodic Minor;Harmonic Major;Hungarian Minor;Phrygian Dominant;Double Harmonic (Byzantine);Neapolitan Minor;Neapolitan Major;Enigmatic;Major Pentatonic;Minor Pentatonic;Blues;Hirajoshi;In Sen;Kumoi;Iwato;Whole Tone;Octatonic (Whole-Half);Octatonic (Half-Whole);Prometheus;Chromatic;Learned 1 (M2);Learned 2 (M2);Learned 3 (M2);Learned 4 (M2)
+19 key v1 | Key | range 0.0000..11.0000 step 1.0000 | default 0.0000 | choices C;C#;D;D#;E;F;F#;G;G#;A;A#;B
+20 octave v1 | Octave | range 0.0000..7.0000 step 1.0000 | default 4.0000 | choices C-1;C0;C1;C2;C3;C4;C5;C6
+21 xInput v1 | X Input | range 0.0000..1.0000 step 1.0000 | default 0.0000 | choices Random;Notes (M2)
+22 yRate v1 | Y Rate | range 0.0000..11.0000 step 1.0000 | default 6.0000 | choices 1/64;1/48;1/32;1/24;1/16;1/12;1/8;1/6;1/4;1/3;1/2;1/1
+23 ySpread v1 | Y Spread | range 0.0000..1.0000 step 0.0001 | default 0.5000
+24 yBias v1 | Y Bias | range 0.0000..1.0000 step 0.0001 | default 0.5000
+25 ySteps v1 | Y Steps | range 0.0000..1.0000 step 0.0001 | default 0.0000
+26 voice1On v1 | Voice 1 On | range 0.0000..1.0000 step 1.0000 | default 1.0000
+27 voice2On v1 | Voice 2 On | range 0.0000..1.0000 step 1.0000 | default 0.0000
+28 voice3On v1 | Voice 3 On | range 0.0000..1.0000 step 1.0000 | default 1.0000
+29 voice1Plays v1 | Voice 1 Plays | range 0.0000..1.0000 step 1.0000 | default 0.0000 | choices Pitch;Drum
+30 voice2Plays v1 | Voice 2 Plays | range 0.0000..1.0000 step 1.0000 | default 0.0000 | choices Pitch;Drum
+31 voice3Plays v1 | Voice 3 Plays | range 0.0000..1.0000 step 1.0000 | default 0.0000 | choices Pitch;Drum
+32 voice1Drum v1 | Voice 1 Drum Note | range 0.0000..127.0000 step 1.0000 | default 36.0000
+33 voice2Drum v1 | Voice 2 Drum Note | range 0.0000..127.0000 step 1.0000 | default 42.0000
+34 voice3Drum v1 | Voice 3 Drum Note | range 0.0000..127.0000 step 1.0000 | default 38.0000
+35 voice1Channel v1 | Voice 1 Channel | range 1.0000..16.0000 step 1.0000 | default 1.0000
+36 voice2Channel v1 | Voice 2 Channel | range 1.0000..16.0000 step 1.0000 | default 1.0000
+37 voice3Channel v1 | Voice 3 Channel | range 1.0000..16.0000 step 1.0000 | default 1.0000
+38 velocity v1 | Velocity | range 1.0000..127.0000 step 1.0000 | default 100.0000
+39 ccChannel v1 | CC Channel | range 1.0000..16.0000 step 1.0000 | default 6.0000
+40 ccY v1 | Y CC | range 0.0000..1.0000 step 1.0000 | default 1.0000
+41 ccX1 v1 | X1 CC | range 0.0000..1.0000 step 1.0000 | default 0.0000
+42 ccX2 v1 | X2 CC | range 0.0000..1.0000 step 1.0000 | default 0.0000
+43 ccX3 v1 | X3 CC | range 0.0000..1.0000 step 1.0000 | default 0.0000
+44 seed v1 | Seed | range 1.0000..9999.0000 step 1.0000 | default 1.0000
+45 cycle v1 | Cycle | range 0.0000..1.0000 step 1.0000 | default 0.0000 | choices Evolve;Repeat
