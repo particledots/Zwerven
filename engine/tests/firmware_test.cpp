@@ -54,6 +54,7 @@ struct Reference
     bool gates[kBlockTicks * 2] {};
     float voltages[kBlockTicks * 4] {};
     int slotOfScale = 0;            // the firmware has 6 scale slots: scales from 6 on are loaded into slot 0
+    float phaseSeen[kBlockTicks][4] {};     // the clock phase each output's lag curve was given
 
     void init (unsigned seed, int scale)
     {
@@ -148,6 +149,11 @@ struct Reference
         const bool* g = gates;
         for (int i = 0; i < kBlockTicks; ++i)
         {
+            const float m = ramps.master[i], s0 = ramps.slave[0][i], s1 = ramps.slave[1][i];
+            phaseSeen[i][0] = p.xClock == 0 || p.xClock == 1 ? s0 : p.xClock == 2 ? m : s1;
+            phaseSeen[i][1] = p.xClock == 0 || p.xClock == 2 ? m : p.xClock == 1 ? s0 : s1;
+            phaseSeen[i][2] = p.xClock == 0 || p.xClock == 3 ? s1 : p.xClock == 1 ? s0 : m;
+            phaseSeen[i][3] = ramps.external[i];        // Y's divided clock
             for (int c = 0; c < 4; ++c) vOut[i][c] = *v++;
             gateOut[i][0] = *g++;
             gateOut[i][1] = ramps.master[i] < 0.5f;
@@ -259,7 +265,7 @@ static int runCompare (int run, std::mt19937& rng, int scale)
         zwerven::MachineOutput o;
         eng.process (p, ramp, b == 0, nullptr, o);
         int firstKind = -1;
-        bool refNotANumber = false;
+        bool pastTable = false;
         float refValue = 0.0f, engValue = 0.0f;
         for (int i = 0; i < kBlockTicks; ++i)
         {
@@ -273,22 +279,21 @@ static int runCompare (int run, std::mt19937& rng, int scale)
                         firstKind = 10 + c;
                         refValue = rv[i][c];
                         engValue = o.voltage[i][c];
-                        refNotANumber = ! std::isfinite (rv[i][c]) && std::isfinite (o.voltage[i][c]);
+                        pastTable = ref.phaseSeen[i][c] >= 1.0f;
                     }
                     ++mismatches;
                 }
         }
-        if (mismatches != 0 && refNotANumber)
+        if (mismatches != 0 && pastTable)
         {
-            // The firmware's lag processor reads one entry past the end of lut_raised_cosine when a ramp stands at
-            // exactly 1.0 (and multiplies it by 0). On the module that is whatever is stored next; in this test build
-            // it was not a number, which then spreads through the firmware's lag state. Zwerven takes the table's last
-            // entry there (engine/fw/.../lag_processor.cc), which is what any ordinary number after the table gives.
+            // The firmware's lag curve reads one entry past the end of lut_raised_cosine when its clock phase reaches
+            // 1.0 or a hair more, so the unchanged firmware's result depends on what the compiler put after the array
+            // (in the Linux build it matches; on the Mac it does not). Zwerven takes the curve's end value there.
+            // Such a run is compared up to that tick.
             ++readPastTable;
             if (readPastTable <= 3)
                 std::printf ("  note: run %d (seed %u, model %d): the firmware read past its lag table at tick %lld "
-                             "(it got %f, Zwerven %f); this run is compared up to there\n", run, seed, p.tModel,
-                             tick, refValue, engValue);
+                             "(it got %g, Zwerven %g); compared up to there\n", run, seed, p.tModel, tick, refValue, engValue);
             return 0;
         }
         CHECK (mismatches == 0, "run %d (seed %u, scale %d, model %d, sync %d) differs at tick %lld: %s %d, firmware %.9g, Zwerven %.9g",

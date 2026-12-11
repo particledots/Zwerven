@@ -184,7 +184,8 @@ The random section (`marbles/random`, `marbles/ramp`, the lookup tables and the 
 firmware in the tests. Changes inside, each marked "Zwerven:": 38 scale slots instead of 6; the ratio lookup of the t
 clock moved into its own function and, in Sync, the clock ramp comes from Logic's song position instead of the clock
 follower; the Deja Vu loop can be saved and put back; read-outs for the panel and the notes; at the end of a ramp the
-lag curve takes the table's last entry instead of reading one past it (same result); Y's quantizer keeps whole volts
+lag curve takes the curve's end value where the firmware reads one entry past its table (its result there depends on
+whatever is stored after the table); Y's quantizer keeps whole volts
 where the firmware reads past the end of an array (garbage on the module). Everything around it (controls, transport,
 notes, CC, scales beyond the firmware's 6, the panel) is new code.
 
@@ -193,7 +194,8 @@ notes, CC, scales beyond the firmware's 6, the panel) is new code.
 - **Firmware comparison**: the unchanged firmware files (eurorack commit f4cfa76, stmlib e3bd7c9) are compiled next to
   the engine; both get the same seeds, settings and changes of settings while running, over 1,224 runs (every model,
   range, Deja Vu state and length, all 34 scales, every mode, clock source and Y setting, free and song-position
-  clock). Every gate and voltage of every tick must be bit-for-bit equal. The firmware's own clock follower fed with a
+  clock). Every gate and voltage of every tick must be bit-for-bit equal (a run where the
+  unchanged firmware reads past its lag table, which happens in the Mac build, is compared up to that tick and reported). The firmware's own clock follower fed with a
   steady clock lands within 3 ms of Zwerven's song-position clock.
 - **Engine tests**: the default melody (notes, channel, scale, grid), the same MIDI at any buffer size, the same notes
   at 32 to 192 kHz, Seed, start positions, stop, jumps, Cycle Evolve and Repeat, locked loops across stop and save,

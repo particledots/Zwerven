@@ -80,8 +80,10 @@ float LagProcessor::Process(float value, float smoothness, float phase) {
   
   float interp_linearity = (1.0f - smoothness) * 5.0f;
   CONSTRAIN(interp_linearity, 0.0f, 1.0f);
-  // Zwerven: at phase 1.0 the firmware reads one entry past the end of the table (with a weight of 0); the result
-  // is the last entry, so take it directly and stay inside the table.
+  // Zwerven: when the phase reaches 1.0 (or a hair more), the firmware's Interpolate() reads one entry past the end
+  // of lut_raised_cosine, so its result depends on whatever is stored after the table. Zwerven takes the curve's end
+  // value there (the table's last entry, 1.0): the value the curve is meant to reach, and what the firmware gives
+  // when the entry after the table is that same value.
   float warped_phase = phase >= 1.0f
       ? lut_raised_cosine[256]
       : Interpolate(lut_raised_cosine, phase, 256.0f);
