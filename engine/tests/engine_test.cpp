@@ -103,8 +103,26 @@ struct Player
     bool looping = false;
     double loopStart = 0.0, loopEnd = 0.0;
 
+    // Keys pressed at fixed sample times, for the modes that use your notes.
+    struct Key { long long at; bool on; int pitch; int channel; };
+    std::vector<Key> keys;
+    size_t nextKey = 0;
+    void press (double seconds, int pitch, double held = 0.1, int channel = 1)
+    {
+        const long long at = (long long) (seconds * sr + 0.5);
+        keys.push_back ({ at, true, pitch, channel });
+        keys.push_back ({ at + (long long) (held * sr), false, pitch, channel });
+        std::stable_sort (keys.begin(), keys.end(), [] (const Key& a, const Key& b) { return a.at < b.at; });
+    }
+
     void block (const Settings& s, int n, bool playing = true)
     {
+        std::vector<InNote> in;
+        while (nextKey < keys.size() && keys[nextKey].at < hostSample + n)
+        {
+            const Key& k = keys[nextKey++];
+            in.push_back ({ (int) std::max<long long> (0, k.at - hostSample), k.on, k.channel, k.pitch, k.on ? 90 : 0 });
+        }
         Block b;
         b.playing = playing;
         b.havePosition = true;
@@ -118,7 +136,7 @@ struct Player
         rec.base = hostSample;
         rec.last = n - 1;
         rec.sampleRate = sr;
-        engine.process (s, b, nullptr, 0, rec);
+        engine.process (s, b, in.empty() ? nullptr : in.data(), (int) in.size(), rec);
         hostSample += n;
         if (playing)
         {
@@ -508,15 +526,269 @@ static void testScales()
             CHECK (std::strlen (syncRateName ((float) k / 100.0f, range)) > 0, "no name for rate %d range %d", k, range);
 }
 
+// ------------------------------------------------------------------------------------------------ your notes
+
+// Note-ons on a channel between two times (seconds).
+static std::vector<int> onsBetween (const Recorder& r, double sr, double from, double to, int channel)
+{
+    std::vector<int> v;
+    for (const auto& e : r.noteOns())
+        if (e.channel == channel && (double) e.at >= from * sr && (double) e.at < to * sr) v.push_back (e.a);
+    return v;
+}
+static bool allAre (const std::vector<int>& v, int pitch)
+{
+    return ! v.empty() && std::all_of (v.begin(), v.end(), [pitch] (int x) { return x == pitch; });
+}
+static Settings threeVoices()
+{
+    Settings s;
+    s.voiceOn[0] = s.voiceOn[1] = s.voiceOn[2] = true;
+    s.channel[0] = 1; s.channel[1] = 2; s.channel[2] = 3;
+    return s;
+}
+
+static void testNotesAsSource()
+{
+    Settings s = threeVoices();
+    s.input = kInputNotes;
+    {
+        Player p;
+        p.press (4.0, 67);
+        p.press (8.0, 64);
+        p.play (s, 12.0, { 512 });
+        for (int ch = 1; ch <= 3; ++ch)
+        {
+            CHECK (allAre (onsBetween (p.rec, p.sr, 0.0, 4.0, ch), 60), "ch %d: before any note it is not C3", ch);
+            CHECK (allAre (onsBetween (p.rec, p.sr, 4.1, 8.0, ch), 67), "ch %d: G3 not followed (or not held)", ch);
+            CHECK (allAre (onsBetween (p.rec, p.sr, 8.1, 12.0, ch), 64), "ch %d: E3 not followed", ch);
+        }
+    }
+    // Octave transposes; Bias transposes by up to Spread's reach (one octave at 12 o'clock).
+    for (int variant = 0; variant < 3; ++variant)
+    {
+        Settings v = s;
+        int expect = 67;
+        if (variant == 0) { v.octave = s.octave + 1; expect = 79; }
+        if (variant == 1) { v.xBias = 1.0f; expect = 79; }
+        if (variant == 2) { v.xBias = 0.0f; expect = 55; }
+        Player p;
+        p.press (1.0, 67);
+        p.play (v, 5.0, { 512 });
+        CHECK (allAre (onsBetween (p.rec, p.sr, 1.5, 5.0, 1), expect), "variant %d: expected %d, got %d", variant, expect,
+               onsBetween (p.rec, p.sr, 1.5, 5.0, 1).empty() ? -1 : onsBetween (p.rec, p.sr, 1.5, 5.0, 1)[0]);
+    }
+    // Default Steps snaps to the Scale; Steps at 12 o'clock keeps the exact note.
+    {
+        Player p, q;
+        p.press (1.0, 66);
+        p.play (s, 5.0, { 512 });
+        Settings exact = s;
+        exact.xSteps = 0.5f;
+        q.press (1.0, 66);
+        q.play (exact, 5.0, { 512 });
+        CHECK (allAre (onsBetween (q.rec, q.sr, 1.5, 5.0, 1), 66), "Steps at 12 o'clock changed F# to another note");
+        const auto snapped = onsBetween (p.rec, p.sr, 1.5, 5.0, 1);
+        CHECK (! snapped.empty() && (snapped[0] == 65 || snapped[0] == 67), "F# in C major did not snap");
+    }
+    // A note struck exactly on a beat counts for that beat. Two keys struck together: the highest.
+    {
+        Settings all = s;
+        all.tBias = 0.5f;
+        Player p;
+        p.press (2.0, 72);
+        p.press (2.0, 65);
+        p.play (all, 6.0, { 512 });
+        int first = -1;
+        for (const auto& e : p.rec.noteOns())
+            if ((double) e.at >= 2.0 * p.sr - 2.0) { first = e.a; CHECK (e.at - 96000 < 400, "late: sample %lld", e.at); break; }
+        CHECK (first == 72, "the note on the beat plays %d", first);
+    }
+}
+
+// X Clock = Your Notes with X Input = Notes: the firmware's shift register.
+static void testShiftRegister()
+{
+    Settings s = threeVoices();
+    s.input = kInputNotes;
+    s.xClock = kXClockExternal;
+    for (int variant = 0; variant < 2; ++variant)          // also: the first note exactly at play start
+    {
+        Player p;
+        const double first = variant == 0 ? 0.0 : 0.7;
+        p.press (first, 62);
+        p.press (4.0, 65);
+        p.press (6.0, 69);
+        p.press (8.0, 72);
+        p.play (s, 11.0, { 480 });
+        CHECK (allAre (onsBetween (p.rec, p.sr, first + 0.1, 4.0, 1), 62), "voice 1 does not play the first note");
+        CHECK (onsBetween (p.rec, p.sr, 0.0, 4.0, 2).empty() && onsBetween (p.rec, p.sr, 0.0, 6.0, 3).empty(),
+               "voices 2 and 3 played before the register had a note for them");
+        CHECK (allAre (onsBetween (p.rec, p.sr, 4.1, 6.0, 2), 62), "voice 2 is not one note behind");
+        CHECK (allAre (onsBetween (p.rec, p.sr, 6.1, 8.0, 1), 69) && allAre (onsBetween (p.rec, p.sr, 6.1, 8.0, 2), 65)
+                   && allAre (onsBetween (p.rec, p.sr, 6.1, 8.0, 3), 62), "register after three notes is wrong");
+        CHECK (allAre (onsBetween (p.rec, p.sr, 8.1, 11.0, 1), 72) && allAre (onsBetween (p.rec, p.sr, 8.1, 11.0, 2), 69)
+                   && allAre (onsBetween (p.rec, p.sr, 8.1, 11.0, 3), 65), "register after four notes is wrong");
+        // Voices never play a pitch you did not play.
+        for (const auto& e : p.rec.noteOns())
+            if ((double) e.at >= (first + 0.01) * p.sr)
+            CHECK (e.a == 62 || e.a == 65 || e.a == 69 || e.a == 72, "pitch %d from nowhere", e.a);
+    }
+}
+
+// X Clock = Your Notes with the module's own random source: X changes when you play, and only then.
+static void testYourNotesClock()
+{
+    Settings s;
+    s.xClock = kXClockExternal;
+    s.voiceOn[0] = true;
+    Player quiet;
+    quiet.play (s, 8.0, { 512 });
+    auto still = pitches (quiet.rec, 1);
+    CHECK (still.size() > 10 && std::all_of (still.begin(), still.end(), [&] (int x) { return x == still[0]; }),
+           "X changed although nothing was played");
+    Player p;
+    for (int k = 1; k < 16; ++k) p.press (k * 0.5 - 0.02, 40 + k % 3, 0.05);
+    p.play (s, 8.0, { 512 });
+    auto moving = pitches (p.rec, 1);
+    std::sort (moving.begin(), moving.end());
+    CHECK (std::unique (moving.begin(), moving.end()) - moving.begin() >= 4, "X hardly changes when notes clock it");
+}
+
+// The same notes at the same places give the same result whatever the buffer size.
+static void testNotesRepeatable()
+{
+    std::mt19937 rng (21);
+    for (int run = 0; run < 12; ++run)
+    {
+        Settings s = threeVoices();
+        s.input = run % 3 == 1 ? kInputRandom : kInputNotes;
+        s.xClock = run % 3 == 0 ? kXClockAll + run % 4 : kXClockExternal;
+        s.xDejaVu = run % 4 == 3 ? kDejaVuOn : kDejaVuOff;
+        s.clock = run % 5 == 4 ? kClockFree : kClockSync;
+        s.ccX[0] = s.ccX[1] = s.ccX[2] = true;
+        std::vector<std::pair<double, int>> played;
+        for (double t = 0.0; t < 7.5; t += 0.03 + (double) (rng() % 100) / 200.0) played.push_back ({ t, 48 + (int) (rng() % 30) });
+        std::vector<Ev> first;
+        const std::vector<int> sizes[4] = { { 64 }, { 512 }, { 977, 13, 1 }, { 4096 } };
+        for (int v = 0; v < 4; ++v)
+        {
+            Player p;
+            for (const auto& n : played) p.press (n.first, n.second, 0.02);
+            p.play (s, 8.0, sizes[v]);
+            auto notes = p.rec.notesOnly();
+            if (v == 0) first = notes;
+            else CHECK (notes == first, "run %d: buffer size changes the notes (%zu / %zu)", run, notes.size(), first.size());
+            p.play (s, 0.5, sizes[v], false);
+            CHECK (p.rec.sounding() == 0, "run %d: notes left on", run);
+        }
+        CHECK (first.size() > 20, "run %d: only %zu events", run, first.size());
+    }
+}
+
+static void testPassingOnNotes()
+{
+    const auto incoming = [] (const Recorder& r) { int n = 0; for (const auto& e : r.events) n += (e.kind != 2 && e.channel == 9) ? 1 : 0; return n; };
+    for (int mode = 0; mode < 4; ++mode)
+    {
+        Settings s;
+        if (mode & 1) s.input = kInputNotes;
+        if (mode & 2) s.xClock = kXClockExternal;
+        Player p;
+        p.press (1.0, 30, 0.2, 9);
+        p.play (s, 2.0, { 512 });
+        CHECK (incoming (p.rec) == (mode == 0 ? 2 : 0), "mode %d while playing: %d of your events passed on", mode, incoming (p.rec));
+        Player q;
+        q.press (0.5, 30, 0.2, 9);
+        q.play (s, 1.0, { 512 }, false);
+        CHECK (incoming (q.rec) == 2, "mode %d stopped: %d passed on", mode, incoming (q.rec));
+        // pressed while stopped, released while playing: the release must go through
+        Player r;
+        r.press (0.5, 30, 1.0, 9);
+        r.play (s, 1.0, { 512 }, false);
+        r.play (s, 1.0, { 512 });
+        CHECK (incoming (r.rec) == 2 && r.rec.on[8][30] == false, "mode %d: key held into play stuck", mode);
+        // pressed while playing, released after stop
+        Player t;
+        t.press (0.5, 30, 1.0, 9);
+        t.play (s, 1.0, { 512 });
+        t.play (s, 1.0, { 512 }, false);
+        CHECK (incoming (t.rec) == (mode == 0 ? 2 : 0) && ! t.rec.on[8][30], "mode %d: key held past stop: %d", mode, incoming (t.rec));
+    }
+}
+
+static void testLearn()
+{
+    for (int key : { 0, 2 })
+    {
+        Engine e;
+        Player p;
+        Settings s = threeVoices();
+        s.key = key;
+        s.plays[2] = kPlaysDrum;
+        p.engine.startLearn (1);
+        CHECK (p.engine.learningSlot() == 1, "learn did not start");
+        // while playing: root five times, third twice, fifth three times
+        const int root = 60 + key;
+        int k = 0;
+        for (int interval : { 0, 7, 0, 4, 0, 7, 0, 4, 0, 7 }) p.press (0.3 + 0.3 * k++, root + interval, 0.1, 9);
+        p.play (s, 4.0, { 512 });
+        CHECK (p.engine.display().learnNotes == 10, "counted %d notes", p.engine.display().learnNotes);
+        CHECK (onsBetween (p.rec, p.sr, 0.0, 4.0, 1).empty() && onsBetween (p.rec, p.sr, 0.0, 4.0, 2).empty(),
+               "pitched voices played during Learn");
+        CHECK (! onsBetween (p.rec, p.sr, 0.0, 4.0, 3).empty(), "drum voice stopped during Learn");
+        CHECK (onsBetween (p.rec, p.sr, 0.0, 4.0, 9).size() == 10, "you did not hear your notes during Learn");
+        CHECK (p.engine.stopLearn(), "nothing learned");
+        const auto& sc = p.engine.learnedScale (1);
+        CHECK (sc.numDegrees == 3 && sc.weight[0] == 255, "learned %d degrees, root weight %d", sc.numDegrees, sc.weight[0]);
+        s.scale = kFirstLearnedScale + 1;
+        s.plays[2] = kPlaysPitch;
+        s.xSpread = 0.9f;
+        s.xSteps = 0.65f;
+        p.ppq = 0.0;
+        const size_t mark = p.rec.events.size();
+        p.play (s, 0.2, { 512 }, false);
+        p.play (s, 8.0, { 512 });
+        int outside = 0, n = 0;
+        for (size_t i = mark; i < p.rec.events.size(); ++i)
+        {
+            const auto& ev = p.rec.events[i];
+            if (ev.kind != 1) continue;
+            ++n;
+            const int d = (ev.a - key + 120) % 12;
+            if (d != 0 && d != 4 && d != 7) ++outside;
+        }
+        CHECK (n > 20 && outside == 0, "key %d: %d of %d notes outside the learned chord", key, outside, n);
+        // Steps right up: only the note you played most. It survives a new seed.
+        s.xSteps = 1.0f;
+        s.seed = 321;
+        const size_t mark2 = p.rec.events.size();
+        p.play (s, 8.0, { 512 });
+        int notRoot = 0, m = 0;
+        for (size_t i = mark2; i < p.rec.events.size(); ++i)
+            if (p.rec.events[i].kind == 1) { ++m; notRoot += p.rec.events[i].a % 12 != key ? 1 : 0; }
+        CHECK (m > 10 && notRoot <= 1, "Steps at the top: %d of %d notes are not the most played one", notRoot, m);
+    }
+    // One note only: the slot stays as it was.
+    Player p;
+    Settings s;
+    p.engine.startLearn (0);
+    p.press (0.2, 60);
+    p.press (0.5, 72);
+    p.play (s, 1.0, { 512 }, false);
+    CHECK (! p.engine.stopLearn() && p.engine.learnedScale (0).numDegrees == 0, "one note made a scale");
+}
+
 // Random settings, transport moves, bypass, resets, All Notes Off and incoming notes. At the end, after stop and
 // every key released, the stand-in instrument must have nothing on.
 static void testStuckNoteFuzz()
 {
     std::mt19937 rng (99);
     std::uniform_real_distribution<float> u (0.0f, 1.0f);
-    long long blocks = 0;
-    for (int run = 0; run < 60; ++run)
+    long long blocks = 0, modeBlocks[4] = {}, learnBlocks = 0;
+    for (int run = 0; run < 240; ++run)
     {
+        const int forced = run % 4;      // 0 anything, 1 X Input = Notes, 2 X Clock = Your Notes, 3 both
         Player p;
         p.sr = run % 2 ? 44100.0 : 48000.0;
         Settings s;
@@ -527,7 +799,7 @@ static void testStuckNoteFuzz()
             const int r = (int) (rng() % 100);
             if (r < 12)
             {
-                switch (rng() % 16)
+                switch (rng() % 19)
                 {
                     case 0: s.model = (int) (rng() % 7); break;
                     case 1: s.rate = u (rng); break;
@@ -543,6 +815,9 @@ static void testStuckNoteFuzz()
                     case 11: s.scale = (int) (rng() % kNumScales); s.xSteps = u (rng); break;
                     case 12: s.seed = 1 + (int) (rng() % 50); break;
                     case 13: s.xClock = (int) (rng() % 5); break;
+                    case 15: s.input = (int) (rng() % 2); break;
+                    case 16: if (p.engine.learningSlot() < 0) p.engine.startLearn ((int) (rng() % 4)); else p.engine.stopLearn(); break;
+                    case 17: if (p.engine.learningSlot() >= 0) p.engine.stopLearn(); else s.scale = kFirstLearnedScale + (int) (rng() % 4); break;
                     case 14: s.jitter = u (rng); s.dejaVu = u (rng); s.loop = (int) (rng() % kNumLoopLengths); break;
                     default: s.ccChannel = 1 + (int) (rng() % 16); s.ccX[rng() % 3] = rng() % 2; break;
                 }
@@ -560,10 +835,14 @@ static void testStuckNoteFuzz()
             }
             if (r == 24) p.bpm = 60.0 + u (rng) * 140.0;
             const int n = 1 + (int) (rng() % 700);
+            if (forced & 1) s.input = kInputNotes;
+            if (forced & 2) s.xClock = kXClockExternal;
+            ++modeBlocks[(s.input == kInputNotes ? 1 : 0) + (s.xClock == kXClockExternal ? 2 : 0)];
+            if (p.engine.learningSlot() >= 0) ++learnBlocks;
             // incoming notes on channels 1-3, pitches 60-66 (so they meet Zwerven's)
             InNote in[4];
             int nIn = 0;
-            if (rng() % 4 == 0)
+            if (rng() % 3 == 0)
             {
                 const int ch = 1 + (int) (rng() % 3), pitch = 60 + (int) (rng() % 7);
                 const bool on = ! held[ch - 1][pitch];
@@ -608,8 +887,10 @@ static void testStuckNoteFuzz()
         CHECK (p.rec.doubleOns == 0, "fuzz run %d: %d note-ons on a sounding note", run, p.rec.doubleOns);
         CHECK (p.rec.badOffsets == 0, "fuzz run %d: %d events outside their block", run, p.rec.badOffsets);
     }
-    std::printf ("  stuck-note fuzz: 60 runs, %lld blocks with random settings, transport, bypass, resets and incoming notes\n",
-                 blocks);
+    std::printf ("  stuck-note fuzz: 240 runs, %lld blocks with random settings, transport, bypass, resets and incoming notes "
+                 "(Notes in %lld, Your Notes clock %lld, both %lld, Learn %lld)\n",
+                 blocks, modeBlocks[1], modeBlocks[2], modeBlocks[3], learnBlocks);
+    CHECK (modeBlocks[1] > 30000 && modeBlocks[2] > 30000 && modeBlocks[3] > 30000 && learnBlocks > 3000, "a new mode was barely tested");
 }
 
 // Speed: 10 minutes at 48 kHz in 64-sample blocks, every voice and CC on, settings moving all the time.
@@ -634,6 +915,10 @@ static void testSpeed()
         s.xSteps = 0.5f + 0.5f * std::sin (w * 230.0f);
         s.tBias = 0.5f + 0.5f * std::sin (w * 410.0f);
         s.dejaVu = 0.5f + 0.5f * std::sin (w * 90.0f);
+        // the second half with your notes as source and clock
+        s.input = i < blocks / 2 ? kInputRandom : kInputNotes;
+        s.xClock = i < blocks / 2 ? kXClockAll : kXClockExternal;
+        if (i >= blocks / 2 && i % 90 == 0) p.press ((double) p.hostSample / p.sr, 40 + i % 37, 0.03);
         p.block (s, 64);
         if (p.rec.events.size() > 100000) p.rec.events.clear();
     }
@@ -653,6 +938,12 @@ int main()
     testVoicesAndDrums();
     testCc();
     testScales();
+    testNotesAsSource();
+    testShiftRegister();
+    testYourNotesClock();
+    testNotesRepeatable();
+    testPassingOnNotes();
+    testLearn();
     testStuckNoteFuzz();
     testSpeed();
     std::printf ("engine tests: %lld checks, %lld failures\n", checks, failures);

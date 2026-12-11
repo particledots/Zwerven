@@ -52,6 +52,8 @@ private:
     {
         zwerven::Settings s;
         zwerven::Display d;
+        bool learning = false;
+        int learnedNotes[zwerven::kNumLearnedScales] {};      // how many notes each slot holds
     };
 
     ZwervenAudioProcessor& proc;
@@ -66,8 +68,7 @@ private:
     std::vector<std::unique_ptr<ZwPill>> pills;
     std::vector<std::unique_ptr<ZwToggle>> toggles;
     std::unique_ptr<ZwSeedBox> seedBox;
-    juce::TextButton newSeed { "NEW SEED" }, learn { juce::String::fromUTF8 ("LEARN \xc2\xb7 M2") };
-    ZwPill* inputPill = nullptr;
+    juce::TextButton newSeed { "NEW SEED" }, learn { "LEARN" };
 
     State state;
     bool stateValid = false;

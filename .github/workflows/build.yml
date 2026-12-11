@@ -31,11 +31,12 @@ jobs:
             grep -E "error:|FAIL" engine-test.log | head -15 | while IFS= read -r line; do echo "::error::ENGINE-TEST: $line"; done
             exit 1
           fi
-          for key in 'engine tests:' 'firmware tests:' 'firmware sync tests:' 'mapper tests:' 'stuck-note fuzz' 'speed:'; do
+          for key in 'engine tests:' 'firmware tests:' 'firmware sync tests:' 'unchanged since' 'mapper tests:' 'stuck-note fuzz' 'speed:'; do
             line=$(grep -h "$key" engine-test.log | head -n 1 | sed 's/^[0-9]*: *//')
             [ -n "$line" ] && echo "::notice::ENGINE-TEST: $line"
           done
           grep -q "mapper tests: .* all checks passed" engine-test.log || { echo "::error::MAPPER-TEST: no pass line found"; exit 1; }
+          grep -q "unchanged since 0.1.0: .* 0 differences" engine-test.log || { echo "::error::UNCHANGED-TEST: no pass line found"; exit 1; }
           grep -q "firmware sync tests: .* 0 failures" engine-test.log || { echo "::error::FIRMWARE-TEST: no pass line found"; exit 1; }
 
   plugin-check:
@@ -107,7 +108,7 @@ jobs:
       - name: Engine tests on Apple silicon
         run: |
           set +e
-          cmake --build build --config Release --target zwerven_engine_test zwerven_firmware_test zwerven_firmware_sync_test zwerven_ccdump -j 4 > enginemac.log 2>&1 \
+          cmake --build build --config Release --target zwerven_engine_test zwerven_firmware_test zwerven_firmware_sync_test zwerven_unchanged_test zwerven_ccdump -j 4 > enginemac.log 2>&1 \
             && ctest --test-dir build --output-on-failure -V >> enginemac.log 2>&1
           code=$?
           tail -n 20 enginemac.log
@@ -206,6 +207,11 @@ jobs:
           Then, in Logic: on a Software Instrument track (any instrument), click an empty MIDI FX slot (above the
           instrument) > Audio Units > particledots > Zwerven. Press play: you hear a random melody in C major.
           If it is not listed: Logic Pro > Settings > Plug-in Manager > Reset & Rescan Selection.
+
+          YOUR OWN NOTES (optional, in the X section of the panel): INPUT > NOTES makes the notes you play the pitch
+          source; CLOCK > Your Notes makes each key you press move X on. While Logic plays, in those two, your keys are
+          not heard by the instrument. LEARN: press, play at least two different notes, press again: the scale is stored
+          in a Learned slot (see the SCALE menu) and saved with the project.
 
           MODULATION (optional): Zwerven sends Y (and X1-X3 if you switch them on) as 14-bit MIDI CC on channel 6:
           Y CC 20/52, X1 CC 21/53, X2 CC 22/54, X3 CC 23/55. To let them move knobs, put Scripter in the MIDI FX

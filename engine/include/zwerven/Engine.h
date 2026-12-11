@@ -12,6 +12,11 @@
 //   - Notes on one channel and pitch are counted (Zwerven's and those arriving on the MIDI input): a second note-on
 //     ends the sounding one first (struck again), and the note-off is sent when the last of them ends.
 //   - Stop, a jump, the cycle wrap, bypass, a reset and All Notes Off end every note Zwerven has sent.
+//   - Your notes: with X Input = Notes the last note pressed is the voltage on the module's SPREAD CV input; with
+//     X Clock = Your Notes the held keys are the X clock input (a new key re-triggers it). In either, while Logic
+//     plays, your notes are used up and not passed on, and the t outputs (and so the notes) come 2 ms later, so a
+//     note played on the beat counts for that beat (the module's own 2 ms of settling).
+//   - Learn drives the firmware's scale recorder with your notes; pitched voices are silent meanwhile.
 //   - Every continuous control is smoothed (the firmware's own knob filter, 0.01 per block of 5 ticks).
 
 #pragma once
@@ -19,7 +24,11 @@
 #include "zwerven/CcStream.h"
 #include "zwerven/Machine.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+
+#include "zw/marbles/scale_recorder.h"
 
 namespace zwerven
 {
@@ -29,6 +38,8 @@ namespace zwerven
     inline constexpr int kNumOctaves = 8;           // C-1 .. C6 (Logic's names), the note at 0 V
     inline constexpr int kNumYRates = 12;
     inline constexpr int kHistory = 16;
+    inline constexpr int kNotesDelayTicks = 64;     // 2 ms: the extra gate delay while your notes are in use
+    inline constexpr int kDelayRing = 128;
     inline constexpr int kCcY = 20, kCcX1 = 21, kCcX2 = 22, kCcX3 = 23;     // coarse; fine = coarse + 32
 
     enum { kClockSync = 0, kClockFree = 1 };
@@ -93,6 +104,8 @@ namespace zwerven
         uint8_t history[kHistory] {};       // per t2 period, oldest first: bit 0 t1, 1 t2, 2 t3 fired
         float yLevel = 0.0f;                // -1..+1
         int tLoopStep = -1, xLoopStep = -1; // 0-based, -1 = not running
+        int learnSlot = -1;                 // Learn is on for this slot (0..3)
+        int learnNotes = 0;                 // notes played since Learn started
     };
 
     // The text the panel shows under Rate (Sync: the note value of t2; Free: Hz).
@@ -109,7 +122,7 @@ namespace zwerven
 
         // inNotes: the block's incoming notes in time order (passed on through the counter).
         void process (const Settings& s, const Block& block, const InNote* inNotes, int numInNotes, Sink& out);
-        void reset() { allOffPending = true; fresh = true; }
+        void reset() { allOffPending = true; fresh = true; forgetKeys(); }
         void bypass (const InNote* inNotes, int numInNotes, Sink& out);
         // All Notes Off / All Sound Off arrived (channel 1..16, or 0 for all): end Zwerven's notes, forget that channel's.
         void allNotesOff (Sink& out, int channel = 0);
@@ -117,6 +130,17 @@ namespace zwerven
         // A locked loop, kept with the project. The processor reads and writes these between blocks.
         const LoopSnapshot& capturedLoop (bool tSection) const { return tSection ? capturedT : capturedX; }
         void setCapturedLoop (bool tSection, const LoopSnapshot& s) { (tSection ? capturedT : capturedX) = s; }
+
+        // Learn: the firmware's scale recorder. stopLearn returns true if the slot was filled (it needs at least two
+        // different notes, otherwise it stays as it was).
+        void startLearn (int slot);
+        bool stopLearn();
+        void cancelLearn() { learnSlot = -1; shown.learnSlot = -1; shown.learnNotes = 0; }
+        int learningSlot() const { return learnSlot; }
+
+        // The 4 learned scales, kept with the project. numDegrees 0 = empty (it plays as C major, firmware scale 1).
+        const ScaleData& learnedScale (int slot) const { return learned[slot & 3]; }
+        void setLearnedScale (int slot, const ScaleData& s);
 
         const Display& display() const { return shown; }
         bool running() const { return wasRunning; }
@@ -137,7 +161,24 @@ namespace zwerven
         bool wasRunning = false, allOffPending = false, fresh = true;
         bool started = false;                       // the machine is running (Sync: the first grid tick has come)
         bool prevGate[kNumVoices] {};
-        bool delayRing[kGateDelayTicks][kNumVoices] {};
+        bool delayRing[kDelayRing][kNumVoices] {};
+        unsigned int delayPos = 0;
+
+        // Your notes
+        uint8_t held[128] {};                       // keys down, per pitch
+        int heldTotal = 0;
+        uint8_t consumed[16][128] {};               // note-ons used up (their note-offs are used up too)
+        int inputNote = -1;                         // the note on the "SPREAD CV", -1 none yet
+        long long inputNoteAt = -1;
+        bool clockPending = false, clockHigh = false;
+        zwstmlib::GateFlags clockFlags = zwstmlib::GATE_FLAG_LOW;
+        bool useNotes = false, consumeNotes = false, learnMute = false;
+        int inputKey = 0;
+
+        // Learn
+        zwmarbles::ScaleRecorder recorder;
+        int learnSlot = -1, learnNotes = 0;
+        ScaleData learned[kNumLearnedScales];
         double sampleRate = 48000.0;
         long long hostSample = 0;                   // host samples since the engine began (start of this block)
         long long originSample = 0;                 // host sample of tick 0 of the current timeline
@@ -172,6 +213,9 @@ namespace zwerven
         void endVoice (int v, int offset, Sink& out);
         void endAllVoices (int offset, Sink& out);
         void passIncoming (const InNote& n, Sink& out);
+        void forgetKeys();
+        void loadLearned();
+        void xClockBlock (zwstmlib::GateFlags* flags);
         void applyVoiceChanges (const Settings& s, Sink& out);
         void fillParams (const Settings& s, bool snap);
         float syncRampAt (long long tick, const zwmarbles::Ratio& r) const;

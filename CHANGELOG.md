@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0 — notes in (milestone 2)
+
+- Input: Notes (your notes are the X source; Bias transposes, Spread sets its reach; shift register with a single X
+  clock), X Clock: Your Notes (the firmware's clock follower), and Learn (the firmware's scale recorder, 4 Learned
+  slots saved with the project). While Logic plays in the first two, your notes are used up, not passed on, and notes
+  come 2 ms later.
+- No new controls. Sounds made with 0.1.0 are unchanged (checked against a frozen copy of the 0.1.0 engine). One
+  exception: a project where "Notes (M2)", "Your Notes (M2)" or a Learned scale had been picked from Logic's own
+  controls view now acts on it.
+- Not yet tested in Logic.
+
 ## 0.1.0 — first build (milestone 1)
 
 - A random rhythm and melody MIDI effect ported from the open-source firmware of Mutable Instruments Marbles by Emilie

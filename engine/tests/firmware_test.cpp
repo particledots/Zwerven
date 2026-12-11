@@ -23,7 +23,9 @@
 #include "marbles/random/random_stream.h"
 #include "marbles/random/t_generator.h"
 #include "marbles/random/x_y_generator.h"
+#include "marbles/scale_recorder.h"
 
+#include "zwerven/Engine.h"
 #include "zwerven/Machine.h"
 #include "zwerven/Scales.h"
 
@@ -66,9 +68,9 @@ struct Reference
         slotOfScale = scale;
         if (scale >= 6) { load (0, scale); slotOfScale = 0; }
     }
-    void load (int slot, int scale)
+    void load (int slot, int scale) { load (slot, zwerven::factoryScale (scale)); }
+    void load (int slot, const zwerven::ScaleData& d)
     {
-        const auto d = zwerven::factoryScale (scale);
         marbles::Scale s {};
         s.base_interval = d.baseInterval;
         s.num_degrees = d.numDegrees;
@@ -76,9 +78,28 @@ struct Reference
         xy.LoadScale (slot, s);
     }
 
-    // gate flags for the t clock input (real clock follower), or nullptr
+    // The X clock input plugged in and silent, as Machine::warmUpXClock does it.
+    void warmUpXClock()
+    {
+        using namespace marbles;
+        using namespace stmlib;
+        Ramps ramps;
+        ramps.master = &rampBuffer[0];
+        ramps.external = &rampBuffer[kBlockTicks];
+        ramps.slave[0] = &rampBuffer[kBlockTicks * 2];
+        ramps.slave[1] = &rampBuffer[kBlockTicks * 3];
+        GateFlags low[kBlockTicks] = { GATE_FLAG_LOW, GATE_FLAG_LOW, GATE_FLAG_LOW, GATE_FLAG_LOW, GATE_FLAG_LOW };
+        for (int i = 0; i < zwerven::kXWarmUpBlocks; ++i)
+        {
+            bool reset = i == zwerven::kXWarmUpBlocks - 1;
+            xy.Process (CLOCK_SOURCE_EXTERNAL, x, y, &reset, low, ramps, voltages, kBlockTicks);
+        }
+    }
+
+    // gate flags for the t clock input (real clock follower) and the X clock input, or nullptr
     void process (const MachineParams& p, bool reset, const stmlib::GateFlags* tClock, const float* stubRamp,
-                  bool gateOut[kBlockTicks][3], float vOut[kBlockTicks][4], float picked[3])
+                  bool gateOut[kBlockTicks][3], float vOut[kBlockTicks][4], float picked[3],
+                  const stmlib::GateFlags* xClock = nullptr)
     {
         using namespace marbles;
         using namespace stmlib;
@@ -140,10 +161,13 @@ struct Reference
         y.ratio = y_divider_ratios[p.yDivider];
         y.scale_index = x.scale_index = slotOfScale;
         const ClockSource source = p.xClock == 1 ? CLOCK_SOURCE_INTERNAL_T1 : p.xClock == 2 ? CLOCK_SOURCE_INTERNAL_T2
-                                 : p.xClock == 3 ? CLOCK_SOURCE_INTERNAL_T3 : CLOCK_SOURCE_INTERNAL_T1_T2_T3;
+                                 : p.xClock == 3 ? CLOCK_SOURCE_INTERNAL_T3
+                                 : (p.xClock == 4 && xClock != nullptr) ? CLOCK_SOURCE_EXTERNAL : CLOCK_SOURCE_INTERNAL_T1_T2_T3;
         bool x_section_reset = false;
-        x_section_reset |= t_section_reset;
-        xy.Process (source, x, y, &x_section_reset, low, ramps, voltages, kBlockTicks);
+        if (source != CLOCK_SOURCE_EXTERNAL)
+            x_section_reset |= t_section_reset;
+        xy.Process (source, x, y, &x_section_reset, source == CLOCK_SOURCE_EXTERNAL ? xClock : low, ramps, voltages,
+                    kBlockTicks);
 
         const float* v = voltages;
         const bool* g = gates;
@@ -153,6 +177,8 @@ struct Reference
             phaseSeen[i][0] = p.xClock == 0 || p.xClock == 1 ? s0 : p.xClock == 2 ? m : s1;
             phaseSeen[i][1] = p.xClock == 0 || p.xClock == 2 ? m : p.xClock == 1 ? s0 : s1;
             phaseSeen[i][2] = p.xClock == 0 || p.xClock == 3 ? s1 : p.xClock == 1 ? s0 : m;
+            if (p.xClock == 4)
+                phaseSeen[i][0] = phaseSeen[i][1] = phaseSeen[i][2] = s0;
             phaseSeen[i][3] = ramps.external[i];        // Y's divided clock
             for (int c = 0; c < 4; ++c) vOut[i][c] = *v++;
             gateOut[i][0] = *g++;
@@ -230,7 +256,39 @@ static float songRamp (long long tick, double bpm, const zwmarbles::Ratio& r)
     return (float) v;
 }
 
-static int runCompare (int run, std::mt19937& rng, int scale)
+// A keyboard: keys of random length and spacing (some much shorter than a block, some pauses of several seconds).
+struct Keys
+{
+    long long next = 40, release = -1;
+    bool down = false;
+    float volts = 0.5f;
+    stmlib::GateFlags flags = stmlib::GATE_FLAG_LOW;
+    void block (std::mt19937& rng, long long tick, stmlib::GateFlags* out)
+    {
+        for (int i = 0; i < kBlockTicks; ++i)
+        {
+            const long long t = tick + i;
+            if (! down && t >= next)
+            {
+                down = true;
+                volts = (float) ((int) (rng() % 61) - 30) / 120.0f + 0.5f;     // a semitone grid, +-2.5 V
+                release = t + 1 + (long long) (rng() % (rng() % 4 == 0 ? 20u : 3000u));
+            }
+            else if (down && t >= release)
+            {
+                down = false;
+                next = t + 1 + (long long) (rng() % (rng() % 30 == 0 ? 150000u : (rng() % 5 == 0 ? 40u : 5000u)));
+            }
+            flags = stmlib::ExtractGateFlags (flags, down);
+            out[i] = flags;
+        }
+    }
+};
+
+static int inputRuns[3] = {};       // runs with external processing, with the X clock input, with both
+
+// mode: bit 0 = external processing (your notes are the X source), bit 1 = the X clock input
+static int runCompare (int run, std::mt19937& rng, int scale, int mode = 0, const zwerven::ScaleData* learned = nullptr)
 {
     const unsigned seed = 1 + (unsigned) (rng() % 9999);
 #ifdef ZWERVEN_STUB_SYNC
@@ -240,10 +298,19 @@ static int runCompare (int run, std::mt19937& rng, int scale)
     MachineParams p = randomParams (rng, false);
 #endif
     p.scale = scale;
+    p.registerMode = (mode & 1) != 0;
+    if (mode & 2) p.xClock = 4;
     Reference ref;
     ref.init (seed, scale);
     zwerven::Machine eng;
     eng.init (seed);
+    if (learned != nullptr)
+    {
+        ref.load (0, *learned);
+        eng.loadScale (scale, *learned);
+    }
+    Keys keys;
+    if (mode != 0) ++inputRuns[mode - 1];
     const double bpm = 60.0 + (double) (rng() % 120);
 
     const int blocks = 4000 + (int) (rng() % 4000);
@@ -251,7 +318,18 @@ static int runCompare (int run, std::mt19937& rng, int scale)
     int mismatches = 0;
     for (int b = 0; b < blocks; ++b)
     {
-        if (b % 97 == 96) wiggle (p, rng);
+        if (b % 97 == 96)
+        {
+            wiggle (p, rng);
+            if (mode != 0)
+            {   // plugging and unplugging the X clock input, switching external processing
+                if (rng() % 40 == 0) p.registerMode = ! p.registerMode;
+                if ((mode & 2) != 0) p.xClock = rng() % 6 == 0 ? (int) (rng() % 4) : 4;
+            }
+        }
+        stmlib::GateFlags xFlags[kBlockTicks];
+        keys.block (rng, tick, xFlags);
+        if (p.registerMode) p.registerValue = keys.volts;
         float ramp[kBlockTicks] {};
         if (p.sync)
         {
@@ -261,9 +339,14 @@ static int runCompare (int run, std::mt19937& rng, int scale)
         bool rg[kBlockTicks][3];
         float rv[kBlockTicks][4];
         float rp[3];
-        ref.process (p, b == 0, nullptr, ramp, rg, rv, rp);
+        ref.process (p, b == 0, nullptr, ramp, rg, rv, rp, xFlags);
         zwerven::MachineOutput o;
-        eng.process (p, ramp, b == 0, nullptr, o);
+        eng.process (p, ramp, b == 0, xFlags, o);
+        if (b == 0 && (mode & 2) != 0)
+        {
+            ref.warmUpXClock();
+            eng.warmUpXClock();
+        }
         int firstKind = -1;
         bool pastTable = false;
         float refValue = 0.0f, engValue = 0.0f;
@@ -284,7 +367,9 @@ static int runCompare (int run, std::mt19937& rng, int scale)
                         refValue = rv[i][c];
                         engValue = o.voltage[i][c];
                         // Out of every possible range (or not a number): the firmware read past one of its tables
-                        const float lo = c < 3 && p.xRange != 2 ? -1.0f : -6.0f, hi = c < 3 && p.xRange == 0 ? 3.0f : 6.0f;
+                        const bool wide = p.registerMode;
+                        const float lo = wide ? -9.0f : (c < 3 && p.xRange != 2 ? -1.0f : -6.0f);
+                        const float hi = wide ? 9.0f : (c < 3 && p.xRange == 0 ? 3.0f : 6.0f);
                         pastTable = ref.phaseSeen[i][c] >= 1.0f || ! std::isfinite (rv[i][c]) || rv[i][c] < lo || rv[i][c] > hi;
                     }
                     ++mismatches;
@@ -380,6 +465,62 @@ static void testClockFollowerTiming()
 }
 #endif
 
+// The scale recorder: the unchanged firmware class, fed as marbles.cc feeds it (gate up, held, gate down), against
+// the scale Zwerven's engine learns from the same notes sent as MIDI.
+struct NoSink final : zwerven::Sink
+{
+    void note (int, bool, int, int, int) override {}
+    void cc (int, int, int, int) override {}
+};
+
+static std::vector<zwerven::ScaleData> testScaleRecorder (std::mt19937& rng)
+{
+    std::vector<zwerven::ScaleData> made;
+    int refused = 0;
+    for (int run = 0; run < 400; ++run)
+    {
+        zwerven::Engine engine;
+        zwerven::Settings s;
+        s.key = (int) (rng() % 12);
+        zwerven::Block b;
+        b.numSamples = 64;
+        NoSink sink;
+        marbles::ScaleRecorder ref;
+        ref.Init();
+        const int slot = (int) (rng() % 4);
+        engine.startLearn (slot);
+        const int notes = (int) (rng() % (run % 10 == 0 ? 3u : 120u));
+        const int spread = run % 7 == 0 ? 1 : 1 + (int) (rng() % 40);
+        const int base = (int) (rng() % 90);
+        for (int k = 0; k < notes; ++k)
+        {
+            const int pitch = std::min (127, base + (int) (rng() % (unsigned) spread));
+            zwerven::InNote in[2] = { { 0, true, 1, pitch, 90 }, { 32, false, 1, pitch, 0 } };
+            engine.process (s, b, in, 2, sink);
+            const float v = (float) (pitch - 60 - s.key) / 12.0f;
+            ref.NewNote (v);
+            const int held = (int) (rng() % 200);
+            for (int i = 0; i < held; ++i) ref.UpdateVoltage (v);
+            ref.AcceptNote();
+        }
+        const bool engineOk = engine.stopLearn();
+        marbles::Scale expect {};
+        const bool refOk = ref.ExtractScale (&expect);
+        CHECK (engineOk == refOk, "recorder run %d: firmware %d, Zwerven %d", run, (int) refOk, (int) engineOk);
+        const auto& got = engine.learnedScale (slot);
+        if (! refOk) { ++refused; CHECK (got.numDegrees == 0, "recorder run %d: a refused scale was stored", run); continue; }
+        CHECK (got.numDegrees == expect.num_degrees && got.baseInterval == expect.base_interval, "recorder run %d: %d notes, firmware %d",
+               run, got.numDegrees, expect.num_degrees);
+        for (int i = 0; i < expect.num_degrees && i < got.numDegrees; ++i)
+            CHECK (std::memcmp (&got.voltage[i], &expect.degree[i].voltage, sizeof (float)) == 0 && got.weight[i] == expect.degree[i].weight,
+                   "recorder run %d degree %d: %g/%d, firmware %g/%d", run, i, got.voltage[i], got.weight[i], expect.degree[i].voltage,
+                   expect.degree[i].weight);
+        if (made.size() < 40) made.push_back (got);
+    }
+    CHECK (refused > 10 && made.size() == 40, "recorder: %d refused, %zu kept", refused, made.size());
+    return made;
+}
+
 int main()
 {
     std::mt19937 rng (20261210);
@@ -395,10 +536,23 @@ int main()
             runCompare (runs, rng, scale);
             ++runs;
         }
+    // External processing (the shift register) and, with the real clock follower, the X clock input.
+#ifdef ZWERVEN_STUB_SYNC
+    for (int k = 0; k < 150; ++k, ++runs) runCompare (runs, rng, k % zwerven::kFirstLearnedScale, 1);
+#else
+    for (int mode = 1; mode <= 3; ++mode)
+        for (int k = 0; k < 200; ++k, ++runs) runCompare (runs, rng, k % zwerven::kFirstLearnedScale, mode);
+    // The scale recorder, then Steps on scales it recorded (in the Learned slots).
+    const auto learned = testScaleRecorder (rng);
+    for (int k = 0; k < (int) learned.size() * 3; ++k, ++runs)
+        runCompare (runs, rng, zwerven::kFirstLearnedScale + k % 4, k % 3 == 0 ? 0 : (k % 3 == 1 ? 1 : 3), &learned[(size_t) k % learned.size()]);
+#endif
+    std::printf ("  new modes: %d runs with external processing, %d with the X clock input, %d with both\n", inputRuns[0],
+                 inputRuns[1], inputRuns[2]);
 #ifndef ZWERVEN_STUB_SYNC
     testClockFollowerTiming();
     std::printf ("firmware tests: %lld checks, %lld failures (%d runs against the unchanged firmware, free clock; "
-                 "clock follower timing; %d runs ended early where the firmware read past its table)\n", checks, failures,
+                 "clock follower timing, scale recorder; %d runs ended early where the firmware read past its table)\n", checks, failures,
                  runs, readPastTable);
 #else
     std::printf ("firmware sync tests: %lld checks, %lld failures (%d runs against the unchanged firmware, song-position "

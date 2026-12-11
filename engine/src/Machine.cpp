@@ -149,9 +149,30 @@ void Machine::process (const MachineParams& p, const float* syncRamp, bool reset
         out.gate[i][2] = *g++;
     }
     for (int c = 0; c < 3; ++c)
+    {
         out.picked[c] = xy.channel (c).picked_quantized_voltage();
+        // How far back in the shift register this output reads (x_y_generator.cc).
+        const int shift = p.xMode == 0 ? c : (p.xMode == 1 ? (c == 2 ? 1 : 0) : 0);
+        out.ready[c] = ! (p.registerMode && source != CLOCK_SOURCE_INTERNAL_T1_T2_T3 && shift > 0
+                          && ! xy.mutable_sequence (0)->HasHistory (shift));
+    }
     out.tLoopStep = t.mutable_sequence()->step();
     out.xLoopStep = xy.mutable_sequence (0)->step();
+}
+
+void Machine::warmUpXClock()
+{
+    Ramps ramps;
+    ramps.master = &rampBuffer[0];
+    ramps.external = &rampBuffer[kBlockTicks];
+    ramps.slave[0] = &rampBuffer[kBlockTicks * 2];
+    ramps.slave[1] = &rampBuffer[kBlockTicks * 3];
+    const GateFlags low[kBlockTicks] = { GATE_FLAG_LOW, GATE_FLAG_LOW, GATE_FLAG_LOW, GATE_FLAG_LOW, GATE_FLAG_LOW };
+    for (int i = 0; i < kXWarmUpBlocks; ++i)
+    {
+        bool reset = i == kXWarmUpBlocks - 1;       // the firmware's X reset: the loops start at step 1
+        xy.Process (CLOCK_SOURCE_EXTERNAL, x, y, &reset, low, ramps, voltages, kBlockTicks);
+    }
 }
 
 void Machine::saveLoops (LoopSnapshot& ts, LoopSnapshot& xs) const

@@ -63,6 +63,13 @@ public:
     int getZoom() const { return zoom.load(); }
     void setZoom (int z) { zoom = juce::jlimit (0, kNumZooms - 1, z); }
 
+    // Learn (message thread). Start fills the Learned slot shown in Scale; otherwise it first moves Scale to the first
+    // empty slot (Learned 1 if all four are full). The slot is fixed until Learn stops.
+    void setLearning (bool on);
+    bool isLearning() const { return learnWanted.load() >= 0; }
+    // A learned slot as last published by the audio thread (numDegrees 0 = empty).
+    zwerven::ScaleData savedLearned (int slot) const;
+
     // For the check program: the locked Deja Vu loops as last published by the audio thread.
     zwerven::LoopSnapshot savedLoop (bool tSection) const;
 
@@ -81,6 +88,12 @@ private:
     zwerven::LoopSnapshot publishedLoop[2];         // [0] t, [1] X
     zwerven::LoopSnapshot incomingLoop[2];
     bool incomingPending = false;
+
+    // Learned scales, the same way. Guarded by loopLock.
+    zwerven::ScaleData publishedLearned[zwerven::kNumLearnedScales];
+    zwerven::ScaleData incomingLearned[zwerven::kNumLearnedScales];
+    bool incomingLearnedPending = false;
+    std::atomic<int> learnWanted { -1 };            // the slot being learned, -1 off
 
     static constexpr int kMaxInNotes = 512;
     zwerven::InNote inNotes[kMaxInNotes];

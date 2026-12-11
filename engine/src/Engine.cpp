@@ -68,6 +68,7 @@ Engine::Engine()
     ccStream.setLane (1, kCcX1, kCcX1 + 32);
     ccStream.setLane (2, kCcX2, kCcX2 + 32);
     ccStream.setLane (3, kCcX3, kCcX3 + 32);
+    recorder.Init();
     machine.init (1);
 }
 
@@ -123,12 +124,47 @@ void Engine::noteOff (int offset, int channel, int pitch, Sink& out)
     if (--c == 0) out.note (offset, false, channel, pitch, 0);
 }
 
+void Engine::forgetKeys()
+{
+    std::memset (held, 0, sizeof (held));
+    heldTotal = 0;
+    inputNote = -1;
+    inputNoteAt = -1;
+    clockPending = false;
+}
+
 void Engine::passIncoming (const InNote& n, Sink& out)
 {
     const int ch = clampInt (n.channel, 1, 16), p = clampInt (n.pitch, 0, 127);
     if (n.on && n.velocity > 0)
     {
+        if (held[p] < 255) { ++held[p]; ++heldTotal; }
+        if (learnSlot >= 0)
+        {
+            // The firmware's recorder: gate up with this voltage, gate down. 1 V per octave, 0 V = the Key's note.
+            recorder.NewNote ((float) (p - 60 - inputKey) / 12.0f);
+            recorder.AcceptNote();
+            if (learnNotes < 9999) ++learnNotes;
+        }
+        else
+        {
+            const long long at = hostSample + n.offset;
+            inputNote = at == inputNoteAt ? std::max (inputNote, p) : p;     // struck together: the highest
+            inputNoteAt = at;
+            clockPending = true;
+        }
+        if (consumeNotes)
+        {
+            if (consumed[ch - 1][p] < 255) ++consumed[ch - 1][p];
+            return;
+        }
         noteOn (n.offset, ch, p, clampInt (n.velocity, 1, 127), out);
+        return;
+    }
+    if (held[p] > 0) { --held[p]; --heldTotal; }
+    if (consumed[ch - 1][p] > 0)
+    {
+        --consumed[ch - 1][p];
         return;
     }
     if (counts[ch - 1][p] == 0)
@@ -156,8 +192,61 @@ void Engine::allNotesOff (Sink& out, int channel)
 {
     endAllVoices (0, out);
     // The All Notes Off itself passes on to the instrument: on its channel nothing is sounding any more.
-    if (channel >= 1 && channel <= 16) std::memset (counts[channel - 1], 0, sizeof (counts[0]));
-    else std::memset (counts, 0, sizeof (counts));
+    if (channel >= 1 && channel <= 16)
+    {
+        std::memset (counts[channel - 1], 0, sizeof (counts[0]));
+        std::memset (consumed[channel - 1], 0, sizeof (consumed[0]));
+    }
+    else
+    {
+        std::memset (counts, 0, sizeof (counts));
+        std::memset (consumed, 0, sizeof (consumed));
+    }
+    std::memset (held, 0, sizeof (held));
+    heldTotal = 0;
+}
+
+// ------------------------------------------------------------------------------------------------ Learn
+
+void Engine::startLearn (int slot)
+{
+    learnSlot = clampInt (slot, 0, kNumLearnedScales - 1);
+    learnNotes = 0;
+    recorder.Clear();
+    shown.learnSlot = learnSlot;
+    shown.learnNotes = 0;
+}
+
+bool Engine::stopLearn()
+{
+    if (learnSlot < 0) return false;
+    const int slot = learnSlot;
+    cancelLearn();
+    zwmarbles::Scale scale {};
+    if (! recorder.ExtractScale (&scale)) return false;
+    ScaleData s;
+    s.baseInterval = scale.base_interval;
+    s.numDegrees = clampInt (scale.num_degrees, 0, kMaxScaleDegrees);
+    for (int i = 0; i < s.numDegrees; ++i)
+    {
+        s.voltage[i] = scale.degree[i].voltage;
+        s.weight[i] = scale.degree[i].weight;
+    }
+    setLearnedScale (slot, s);
+    return true;
+}
+
+void Engine::setLearnedScale (int slot, const ScaleData& s)
+{
+    if (slot < 0 || slot >= kNumLearnedScales) return;
+    learned[slot] = s;
+    machine.loadScale (kFirstLearnedScale + slot, s.numDegrees > 0 ? s : factoryScale (0));
+}
+
+void Engine::loadLearned()
+{
+    for (int i = 0; i < kNumLearnedScales; ++i)
+        if (learned[i].numDegrees > 0) machine.loadScale (kFirstLearnedScale + i, learned[i]);
 }
 
 int Engine::pitchFor (const Settings& s, int voice) const
@@ -225,8 +314,11 @@ void Engine::fillParams (const Settings& s, bool snap)
     params.xMode = clampInt (s.xMode, 0, 2);
     params.xRange = clampInt (s.xRange, 0, 2);
     params.scale = clampInt (s.scale, 0, kNumScales - 1);
-    params.xClock = s.xClock == kXClockExternal ? kXClockAll : clampInt (s.xClock, 0, 3);   // your notes: milestone 2
-    params.registerMode = false;                                                             // milestone 2
+    params.xClock = clampInt (s.xClock, 0, kXClockExternal);
+    params.registerMode = s.input == kInputNotes;
+    // The voltage on the SPREAD CV input: your note at 1 V per octave from the Key's note at C3; 0 V before any note.
+    const float volts = inputNote < 0 ? 0.0f : (float) (inputNote - 60 - clampInt (s.key, 0, 11)) / 12.0f;
+    params.registerValue = clampF (volts * 0.1f + 0.5f, 0.0f, 1.0f);
     params.ySpread = smooth[9];
     params.yBias = smooth[10];
     params.ySteps = smooth[11];
@@ -242,7 +334,9 @@ void Engine::runMachineBlock (const Settings& s)
         const auto r = machine.syncRatio (params);
         for (int i = 0; i < kBlockTicks; ++i) ramp[i] = syncRampAt (tickNext + i, r);
     }
-    machine.process (params, params.sync ? ramp : nullptr, false, nullptr, mo);
+    zwstmlib::GateFlags xFlags[kBlockTicks];
+    xClockBlock (xFlags);
+    machine.process (params, params.sync ? ramp : nullptr, false, xFlags, mo);
 
     LoopSnapshot t, x;
     if (locked (s, true) || locked (s, false))
@@ -251,6 +345,25 @@ void Engine::runMachineBlock (const Settings& s)
         if (locked (s, true)) capturedT = t;
         if (locked (s, false)) capturedX = x;
     }
+}
+
+// The X clock input for one block: high while a key is down; a new key makes a new rising edge.
+void Engine::xClockBlock (zwstmlib::GateFlags* flags)
+{
+    for (int i = 0; i < kBlockTicks; ++i)
+    {
+        bool high = heldTotal > 0;
+        if (clockPending)
+        {
+            if (clockHigh) high = i != 0;       // already up: down for one tick, then up again
+            else if (i == 0) high = true;       // up, even if the key is already released
+        }
+        clockFlags = zwstmlib::ExtractGateFlags (clockFlags, high);
+        flags[i] = clockFlags;
+    }
+    // A pulse that was only just raised stays up long enough to be seen as one.
+    clockHigh = (flags[kBlockTicks - 1] & zwstmlib::GATE_FLAG_HIGH) != 0;
+    clockPending = false;
 }
 
 // Starting the machine: one hidden block in which the t clock ramp stands at its end (0.9999), with the firmware's
@@ -262,7 +375,10 @@ void Engine::primeMachine (const Settings& s)
     MachineParams pre = params;
     pre.sync = true;
     const float end[kBlockTicks] = { kMaxRamp, kMaxRamp, kMaxRamp, kMaxRamp, kMaxRamp };
-    machine.process (pre, end, true, nullptr, mo);
+    const zwstmlib::GateFlags low[kBlockTicks] = { zwstmlib::GATE_FLAG_LOW, zwstmlib::GATE_FLAG_LOW,
+                                                   zwstmlib::GATE_FLAG_LOW, zwstmlib::GATE_FLAG_LOW, zwstmlib::GATE_FLAG_LOW };
+    machine.process (pre, end, true, low, mo);
+    if (params.xClock == kXClockExternal) machine.warmUpXClock();
     moUsed = kBlockTicks;
     std::memset (delayRing, 0, sizeof (delayRing));
 }
@@ -271,7 +387,13 @@ void Engine::restart (const Settings& s, long long atSample, double atPpq, doubl
 {
     endAllVoices ((int) std::max (0LL, atSample - hostSample), out);
     machine.init ((unsigned int) clampInt (s.seed, 1, 9999));
+    loadLearned();
     appliedSeed = s.seed;
+    // The input starts from nothing (so a bounce repeats), unless you are holding the key.
+    if (inputNote >= 0 && held[inputNote] == 0) { inputNote = -1; inputNoteAt = -1; }
+    clockPending = false;
+    clockHigh = heldTotal > 0;
+    clockFlags = clockHigh ? zwstmlib::GATE_FLAG_HIGH : zwstmlib::GATE_FLAG_LOW;
     if (locked (s, true)) machine.restoreLoop (true, capturedT);
     if (locked (s, false)) machine.restoreLoop (false, capturedX);
 
@@ -297,12 +419,13 @@ void Engine::restart (const Settings& s, long long atSample, double atPpq, doubl
 void Engine::handleTick (const Settings& s, int i, int offset, Sink& out)
 {
     bool g[kNumVoices];
+    const unsigned int delay = (unsigned int) (kGateDelayTicks + (useNotes ? kNotesDelayTicks : 0));
     for (int c = 0; c < kNumVoices; ++c)
     {
-        g[c] = delayRing[0][c];
-        delayRing[0][c] = delayRing[1][c];
-        delayRing[1][c] = mo.gate[i][c];
+        g[c] = delayRing[(delayPos - delay) % kDelayRing][c];
+        delayRing[delayPos % kDelayRing][c] = mo.gate[i][c];
     }
+    ++delayPos;
 
     // Gates that fall end their notes first, then rising gates start notes (at the same sample).
     for (int c = 0; c < kNumVoices; ++c)
@@ -319,6 +442,7 @@ void Engine::handleTick (const Settings& s, int i, int offset, Sink& out)
         if (! g[c] || prevGate[c]) continue;
         pendingColumn |= (uint8_t) (1 << c);
         if (! s.voiceOn[c]) continue;
+        if (s.plays[c] == kPlaysPitch && (learnMute || ! mo.ready[c])) continue;
         const int pitch = pitchFor (s, c);
         const int channel = clampInt (s.channel[c], 1, 16);
         if (voices[c].active) endVoice (c, offset, out);
@@ -340,7 +464,8 @@ void Engine::handleTick (const Settings& s, int i, int offset, Sink& out)
         {
             if (! s.ccX[c]) continue;
             double x = v[c] / 5.0;                                  // -5..+5 V
-            if (params.xRange == 0) x = v[c] - 1.0;                 // 0..2 V
+            if (params.registerMode) {}                             // your notes: the whole -5..+5 V
+            else if (params.xRange == 0) x = v[c] - 1.0;            // 0..2 V
             else if (params.xRange == 1) x = v[c] / 2.5 - 1.0;      // 0..5 V
             ccStream.update (1 + c, x, dt, offset, ccOut);
         }
@@ -392,8 +517,10 @@ void Engine::bypass (const InNote* in, int n, Sink& out)
     wasRunning = false;
     started = false;
     overshoot = -1.0;
+    consumeNotes = false;
     for (int i = 0; i < n; ++i) passIncoming (in[i], out);
     shown.running = false;
+    shown.learnNotes = learnNotes;
 }
 
 void Engine::process (const Settings& s, const Block& b, const InNote* in, int n, Sink& out)
@@ -413,9 +540,16 @@ void Engine::process (const Settings& s, const Block& b, const InNote* in, int n
         allOffPending = false;
     }
     applyVoiceChanges (s, out);
+    inputKey = clampInt (s.key, 0, 11);
+    useNotes = s.input == kInputNotes || s.xClock == kXClockExternal;
+    if (learnSlot >= 0 && ! learnMute)
+        for (int v = 0; v < kNumVoices; ++v)
+            if (s.plays[v] == kPlaysPitch) endVoice (v, 0, out);
+    learnMute = learnSlot >= 0;
 
     const bool run = b.playing && b.havePosition && std::isfinite (b.ppq) && std::fabs (b.ppq) < 1.0e9;
     const long long blockEnd = hostSample + b.numSamples;
+    consumeNotes = run && useNotes && learnSlot < 0;
     if (! run)
     {
         endAllVoices (0, out);
@@ -424,6 +558,7 @@ void Engine::process (const Settings& s, const Block& b, const InNote* in, int n
         overshoot = -1.0;
         while (inIndex < inCount) passIncoming (inNotes[inIndex++], out);
         shown.running = false;
+        shown.learnNotes = learnNotes;
         shown.tLoopStep = shown.xLoopStep = -1;
         for (bool& l : shown.lamp) l = false;
         hostSample = blockEnd;
@@ -512,6 +647,7 @@ void Engine::process (const Settings& s, const Block& b, const InNote* in, int n
     hostSample = blockEnd;
 
     shown.running = started;
+    shown.learnNotes = learnNotes;
     for (int c = 0; c < kNumVoices; ++c) shown.lamp[c] = prevGate[c];
     if (! started) shown.tLoopStep = shown.xLoopStep = -1;
 }

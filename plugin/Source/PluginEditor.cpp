@@ -117,6 +117,7 @@ juce::Array<juce::Rectangle<int>> ZwervenPanel::liveAreas()
     a.add ({ 494, 214, 22, 40 });            // 9
     a.add ({ 604, 360, 22, 80 });            // 10: X2's clock to Y
     a.add ({ 638, 466, 18, 22 });            // 11: Y to CC
+    a.add ({ 736, kR5 - 12, 114, 24 });      // 12: the lamp on Learn
     return a;
 }
 
@@ -165,12 +166,10 @@ ZwervenPanel::ZwervenPanel (ZwervenAudioProcessor& p) : proc (p), apvts (p.getVa
     menu (octaveBox, octave, { 796, kR2 - 9, 50, 18 });
     menu (scaleBox, scale, { 572, kR3 - 9, 274, 18 });
     menu (xClockBox, xClock, { 572, kR4 - 9, 156, 18 });
-    inputPill = &pill (xInput, { "RANDOM", juce::String::fromUTF8 ("NOTES \xc2\xb7 M2") }, { 572, kR5 - 9, 156, 18 });
-    inputPill->setChoiceDimmed (1, true);
+    pill (xInput, { "RANDOM", "NOTES" }, { 572, kR5 - 9, 156, 18 });
     learn.setBounds (740, kR5 - 9, 106, 18);
     learn.setComponentID ("learn");
-    learn.setEnabled (false);          // milestone 2
-    learn.setAlpha (dimAlpha);
+    learn.onClick = [this] { proc.setLearning (! proc.isLearning()); timerCallback(); };
     addAndMakeVisible (learn);
 
     // Y
@@ -252,7 +251,11 @@ void ZwervenPanel::menu (juce::ComboBox& b, const char* id, juce::Rectangle<int>
     if (auto* c = dynamic_cast<juce::AudioParameterChoice*> (p))
     {
         for (int i = 0; i < c->choices.size(); ++i)
-            b.addItem (kind == 2 ? c->choices[i] + (juce::String (id) == ZwParams::loopLength ? " steps" : "") : c->choices[i], i + 1);
+        {
+            // The list keeps "(M2)" in some names (nothing in it is ever renamed); the panel leaves it off.
+            const auto name = c->choices[i].replace (" (M2)", "");
+            b.addItem (kind == 2 ? name + (juce::String (id) == ZwParams::loopLength ? " steps" : "") : name, i + 1);
+        }
     }
     else
     {
@@ -260,9 +263,6 @@ void ZwervenPanel::menu (juce::ComboBox& b, const char* id, juce::Rectangle<int>
         for (int v = juce::roundToInt (range.start), i = 1; v <= juce::roundToInt (range.end); ++v, ++i)
             b.addItem (kind == 1 ? ZwParams::noteName (v) : juce::String (v), i);
     }
-    // milestone 2 entries cannot be chosen yet
-    for (int i = 0; i < b.getNumItems(); ++i)
-        if (b.getItemText (i).contains ("(M2)")) b.setItemEnabled (b.getItemId (i), false);
     boxAttachments.push_back (std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (apvts, id, b));
     b.setBounds (r);
     b.setComponentID (id);
@@ -299,6 +299,22 @@ juce::String ZwervenPanel::valueText (const char* id) const
         const float pr = (2.0f * m - 1.0f) * (2.0f * m - 1.0f);
         return juce::String (juce::roundToInt (pr * 100.0f)) + (d < 0.5f ? " % new" : " % jumps");
     }
+    if (s.input == zwerven::kInputNotes && key == xSpread)
+    {
+        // your notes: Bias transposes them, Spread sets how far it reaches
+        const float oct = std::round (20.0f * s.xSpread) / 10.0f;
+        if (oct == 0.0f) return "no reach";
+        const bool whole = std::abs (oct - std::round (oct)) < 0.01f;
+        return juce::String::fromUTF8 ("reach \xc2\xb1") + juce::String (oct, whole ? 0 : 1) + " oct";
+    }
+    if (s.input == zwerven::kInputNotes && key == xBias)
+    {
+        const int semis = juce::roundToInt (48.0f * s.xSpread * (s.xBias - 0.5f));
+        if (semis == 0) return "no shift";
+        if (s.xMode != 0)                                                  // Bump, Tilt: up for some, down for others
+            return juce::String::fromUTF8 ("\xc2\xb1") + juce::String (std::abs (semis)) + " semitones";
+        return (semis > 0 ? "+" : "") + juce::String (semis) + (std::abs (semis) == 1 ? " semitone" : " semitones");
+    }
     if (key == xSpread)
     {
         const float v = s.xSpread;
@@ -318,7 +334,12 @@ juce::String ZwervenPanel::valueText (const char* id) const
         if (amount <= 0.0f) return s.xSteps < 0.45f ? "smooth" : "free pitch";
         const int level = juce::jlimit (0, 7, (int) std::floor (amount * 7.0f + 0.5f));
         if (level == 0) return "free pitch";
-        const auto sc = zwerven::factoryScale (s.scale);
+        auto sc = zwerven::factoryScale (s.scale);                          // an empty Learned slot plays C major
+        if (s.scale >= zwerven::kFirstLearnedScale)
+        {
+            const auto learned = proc.savedLearned (s.scale - zwerven::kFirstLearnedScale);
+            if (learned.numDegrees > 0) sc = learned;
+        }
         int thresholds[7] = { 0, 16, 32, 64, 128, 192, 255 };
         int second = 0;
         for (int d = 0; d < sc.numDegrees; ++d)
@@ -382,6 +403,7 @@ void ZwervenPanel::applyDimming()
         dim (voiceDrumIds[v], ! s.voiceOn[v] || s.plays[v] != zwerven::kPlaysDrum);
         anyPitch = anyPitch || (s.voiceOn[v] && s.plays[v] == zwerven::kPlaysPitch);
     }
+    dim (xRange, s.input == zwerven::kInputNotes);      // your notes set the range
     dim (key, ! anyPitch);
     dim (octave, ! anyPitch);
     dim (velocity, ! (s.voiceOn[0] || s.voiceOn[1] || s.voiceOn[2]));
@@ -406,6 +428,12 @@ void ZwervenPanel::timerCallback()
     if (proc.getDisplay().read (now)) state.d = now;
     const bool first = ! stateValid;
     stateValid = true;
+    state.learning = proc.isLearning();
+    for (int i = 0; i < zwerven::kNumLearnedScales; ++i)
+        state.learnedNotes[i] = proc.savedLearned (i).numDegrees;
+    const juce::String learnText = ! state.learning ? juce::String ("LEARN")
+        : juce::String::fromUTF8 ("LEARN \xc2\xb7 ") + juce::String (state.d.learnSlot >= 0 ? state.d.learnNotes : 0);
+    if (learn.getButtonText() != learnText) learn.setButtonText (learnText);
     applyDimming();
 
     const auto areas = liveAreas();
@@ -427,7 +455,11 @@ void ZwervenPanel::timerCallback()
     if (moved (a.rate, b.rate) || a.clock != b.clock || a.range != b.range || moved (a.tBias, b.tBias) || moved (a.jitter, b.jitter)) repaint (areas[2]);
     if (moved (a.gateLength, b.gateLength) || moved (a.gateVary, b.gateVary)) repaint (areas[3]);
     if (moved (a.dejaVu, b.dejaVu)) repaint (areas[4]);
-    if (moved (a.xSpread, b.xSpread) || moved (a.xBias, b.xBias) || moved (a.xSteps, b.xSteps) || a.scale != b.scale) repaint (areas[5]);
+    if (moved (a.xSpread, b.xSpread) || moved (a.xBias, b.xBias) || moved (a.xSteps, b.xSteps) || a.scale != b.scale
+        || a.input != b.input || a.xMode != b.xMode
+        || std::memcmp (before.learnedNotes, state.learnedNotes, sizeof (state.learnedNotes)) != 0)
+        repaint (areas[5]);
+    if (before.learning != state.learning) repaint (areas[12]);
     if (moved (a.ySpread, b.ySpread) || moved (a.yBias, b.yBias) || moved (a.ySteps, b.ySteps)) repaint (areas[6]);
     if (std::abs (da.yLevel - db.yLevel) > 0.002f) repaint (areas[7]);
     if (a.tDejaVu != b.tDejaVu || a.xDejaVu != b.xDejaVu) { repaint (areas[8]); repaint (areas[9]); }
@@ -553,6 +585,14 @@ void ZwervenPanel::paintOverChildren (juce::Graphics& g)
             textIn (g, laneNote (v), noteFont(), 456.0f, y + 5.5f, s.voiceOn[v] ? text() : soft(), juce::Justification::centredLeft);
             textIn (g, laneInfo (v), valueFont(), 500.0f, y + 3.4f, muted(), juce::Justification::centredLeft);
         }
+    }
+
+    if (state.learning && clip.intersects (areas[12]))
+    {
+        const auto r = learn.getBounds().toFloat();
+        g.setColour (lamp());
+        g.drawRoundedRectangle (r, r.getHeight() * 0.5f, 0.9f);
+        drawLamp (g, r.getX() + 11.0f, r.getCentreY(), true, 2.2f);
     }
 
     if (clip.intersects (areas[1]))

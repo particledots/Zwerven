@@ -3,8 +3,8 @@
 // IMPORTANT: these ids, their order, ranges and menu lists were fixed in the first build (0.1.0) and must never
 // change. Saved projects and automation refer to them. Anything new is added at the END with ParameterID version 2.
 // check/golden/ holds a copy of this list as shipped by every version; the build fails if it changes.
-// The list already holds milestone 2's controls (Input: Notes, X Clock: Your Notes, the Learned scales); in 0.1.0
-// they are stored but do nothing, and the panel shows them dimmed.
+// Input: Notes, X Clock: Your Notes and the Learned scales work since 0.2.0 (in 0.1.0 they were stored but did
+// nothing). Their names keep "(M2)" because nothing is renamed; the panel leaves it off.
 
 #pragma once
 
@@ -34,7 +34,7 @@ namespace ZwParams
     inline constexpr const char* scale      = "scale";       // 38 scales
     inline constexpr const char* key        = "key";
     inline constexpr const char* octave     = "octave";      // C-1 .. C6 (the note at 0 V)
-    inline constexpr const char* xInput     = "xInput";      // Random / Notes (milestone 2)
+    inline constexpr const char* xInput     = "xInput";      // Random / your notes
     inline constexpr const char* yRate      = "yRate";
     inline constexpr const char* ySpread    = "ySpread";
     inline constexpr const char* yBias      = "yBias";

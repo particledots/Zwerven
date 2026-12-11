@@ -2,9 +2,10 @@
 // as the firmware's main loop drives it (Process() in marbles/marbles.cc of github.com/pichenettes/eurorack), one
 // block of 5 ticks at a time, at the firmware's own rate of 32,000 ticks a second.
 //
-// What is not here (and so not compared with the firmware): reading knobs and CV (Zwerven's controls arrive already
-// smoothed), the LEDs and buttons, scale recording, calibration, and the clock follower for the t section's clock
-// input (in Sync the ramp is supplied from Logic's song position instead).
+// What is not here: reading knobs and CV (Zwerven's controls arrive already smoothed, and incoming notes stand in for
+// the SPREAD CV and the X clock input), the LEDs and buttons, calibration, and the clock follower for the t section's
+// clock input (in Sync the ramp is supplied from Logic's song position instead). The firmware's scale recorder is
+// driven by the Engine.
 
 #pragma once
 
@@ -19,6 +20,7 @@ namespace zwerven
     inline constexpr int kTickRate = 32000;     // the firmware's sample rate
     inline constexpr int kBlockTicks = 5;       // the firmware's block size
     inline constexpr int kGateDelayTicks = 2;   // the firmware delays its gate outputs by 2 ticks after the voltages
+    inline constexpr int kXWarmUpBlocks = 656;  // 0.1 s of silence on the X clock input
 
     enum { kDejaVuOff = 0, kDejaVuOn = 1, kDejaVuLocked = 2 };
     enum { kXClockAll = 0, kXClockT1 = 1, kXClockT2 = 2, kXClockT3 = 3, kXClockExternal = 4 };
@@ -41,7 +43,7 @@ namespace zwerven
         int xRange = 2;             // 0 = 0..2 V, 1 = 0..5 V, 2 = -5..+5 V
         int scale = 0;              // 0..kNumScales-1
         int xClock = kXClockAll;
-        bool registerMode = false;  // external processing (milestone 2)
+        bool registerMode = false;  // external processing: your notes are the X source
         float registerValue = 0.5f;
 
         float ySpread = 0.5f, yBias = 0.5f, ySteps = 0.0f;
@@ -53,6 +55,7 @@ namespace zwerven
         bool gate[kBlockTicks][3] {};           // t1, t2, t3 (not yet delayed)
         float voltage[kBlockTicks][4] {};       // X1, X2, X3, Y, in volts
         float picked[3] {};                     // X1..X3: the (quantized) voltage picked at their last clock
+        bool ready[3] { true, true, true };     // false: a shift register output that has no note yet
         int tLoopStep = 0, xLoopStep = 0;       // Deja Vu loop positions (0-based) at the end of the block
     };
 
@@ -75,6 +78,10 @@ namespace zwerven
         // reset: the firmware's reset (start of play), as the clock follower flags it when a clock restarts.
         void process (const MachineParams& p, const float* syncRamp, bool reset, const zwstmlib::GateFlags* xClock,
                       MachineOutput& out);
+
+        // The X clock input has been connected for a while and nothing has arrived: what the module sees before the
+        // first pulse. Without this the first note at play start would not register. Deja Vu loops start at step 1.
+        void warmUpXClock();
 
         // The firmware's ratio for the t clock in Sync (from Rate and Range), for filling the supplied ramp.
         zwmarbles::Ratio syncRatio (const MachineParams& p);

@@ -48,6 +48,25 @@ if(ZWERVEN_BUILD_TESTS)
         message(FATAL_ERROR "Node.js is needed for the mapper test")
     endif()
 
+    # The 0.1.0 engine as shipped, frozen under its own names, run next to this one: old sounds must not change.
+    set(FROZEN tests/frozen-0.1.0)
+    add_executable(zwerven_unchanged_test
+        tests/unchanged_test.cpp
+        ${FROZEN}/Machine.cpp ${FROZEN}/Engine.cpp ${FROZEN}/Scales.cpp ${FROZEN}/CcStream.cpp
+        ${FROZEN}/zw010/marbles/random/t_generator.cc
+        ${FROZEN}/zw010/marbles/random/x_y_generator.cc
+        ${FROZEN}/zw010/marbles/random/output_channel.cc
+        ${FROZEN}/zw010/marbles/random/lag_processor.cc
+        ${FROZEN}/zw010/marbles/random/quantizer.cc
+        ${FROZEN}/zw010/marbles/random/discrete_distribution_quantizer.cc
+        ${FROZEN}/zw010/marbles/ramp/ramp_extractor.cc
+        ${FROZEN}/zw010/marbles/resources.cc
+        ${FROZEN}/zw010/stmlib/dsp/units.cc)
+    target_include_directories(zwerven_unchanged_test SYSTEM PRIVATE ${FROZEN})
+    target_link_libraries(zwerven_unchanged_test PRIVATE zwerven_engine)
+    target_compile_options(zwerven_unchanged_test PRIVATE -w -fno-fast-math -ffp-contract=off)
+    add_test(NAME unchanged COMMAND zwerven_unchanged_test)
+
     # The UNCHANGED firmware files, compiled next to the engine and run side by side with it.
     add_executable(zwerven_firmware_test
         tests/firmware_test.cpp

@@ -165,6 +165,23 @@ static std::vector<Out> noteOns (const std::vector<Out>& v)
     return r;
 }
 
+static void sendKey (Rig& rig, int pitch, bool on, int n = 256)
+{
+    juce::MidiBuffer in;
+    if (on) in.addEvent (juce::MidiMessage::noteOn (1, pitch, (juce::uint8) 100), 0);
+    else    in.addEvent (juce::MidiMessage::noteOff (1, pitch), 0);
+    rig.run (n, in);
+}
+static void teach (Rig& rig, std::initializer_list<int> notes)
+{
+    rig.proc.setLearning (true);
+    rig.run (256);
+    for (int k : notes) { sendKey (rig, k, true); sendKey (rig, k, false); }
+    rig.proc.setLearning (false);
+    rig.run (256);
+}
+static const std::initializer_list<int> kChord { 60, 67, 60, 64, 60, 67, 60 };   // C most, then G, then E
+
 // ------------------------------------------------------------------------------------------------ 1. control list
 
 static juce::StringArray dumpLayout (Processor& proc)
@@ -184,7 +201,7 @@ static juce::StringArray dumpLayout (Processor& proc)
     return lines;
 }
 
-static const char* const kVersions[] = { "0.1.0" };    // every version that shipped a golden list and state
+static const char* const kVersions[] = { "0.1.0", "0.2.0" };    // every version that shipped a golden list and state
 
 // The value every control gets in a golden project: away from its default (and never a milestone-2-only choice).
 static float goldenValue (juce::RangedAudioParameter* p, int i)
@@ -214,6 +231,9 @@ static void testControlList (const juce::File& dir, bool writeGolden)
         if (golden.existsAsFile() || state.existsAsFile()) { std::printf ("golden files for %s already exist: not touched\n", version.toRawUTF8()); return; }
         dir.createDirectory();
         golden.replaceWithText (now.joinIntoString ("\n") + "\n", false, false, "\n");
+        Rig taught;
+        teach (taught, kChord);
+        auto& proc = taught.proc;
         for (int i = 0; i < (int) params.size(); ++i) set (proc, params[(size_t) i]->paramID.toRawUTF8(), goldenValue (params[(size_t) i], i));
         proc.setZoom (3);
         juce::MemoryBlock mb;
@@ -247,6 +267,9 @@ static void testControlList (const juce::File& dir, bool writeGolden)
         for (int i = 0; i < old.size() && i < (int) loaded.size(); ++i)
             ok += same (loaded[(size_t) i], get (loaded[(size_t) i]), goldenValue (loaded[(size_t) i], i)) ? 1 : 0;
         CHECK (ok == old.size(), "project saved by %s: %d of %d controls as saved", version, ok, old.size());
+        const auto slot = fresh.savedLearned (0);
+        if (juce::String (version) == "0.1.0") CHECK (slot.numDegrees == 0, "0.1.0 has no learned scales");
+        else CHECK (slot.numDegrees == 3 && slot.weight[0] == 255, "%s: learned slot 1 has %d notes", version, slot.numDegrees);
         CHECK (fresh.getZoom() == 3, "project saved by %s: window size", version);
     }
 }
@@ -361,7 +384,7 @@ static void testFuzz (unsigned seed)
 {
     std::mt19937 rng (seed);
     auto pick = [&rng] (int lo, int hi) { return lo + (int) (rng() % (unsigned) (hi - lo + 1)); };
-    int blocks = 0;
+    int blocks = 0, inNotes = 0, yourClock = 0, learning = 0;
     long long notes = 0;
     for (int run = 0; run < 50; ++run)
     {
@@ -379,6 +402,12 @@ static void testFuzz (unsigned seed)
             if (pick (0, 40) == 0) rig.head.bpm = pick (20, 400);
             if (pick (0, 40) == 0) { rig.head.looping = ! rig.head.looping; rig.head.loopStart = pick (0, 16) * 0.5; rig.head.loopEnd = rig.head.loopStart + pick (1, 16) * 0.25; }
             if (pick (0, 200) == 0) rig.proc.reset();
+            if (pick (0, 60) == 0) rig.proc.setLearning (! rig.proc.isLearning());
+            if (run % 3 == 1) set (rig.proc, ZwParams::xInput, 1);
+            if (run % 3 == 2 || run % 6 == 1) set (rig.proc, ZwParams::xClock, 4);
+            inNotes += juce::roundToInt (get (param (rig.proc, ZwParams::xInput))) == 1 ? 1 : 0;
+            yourClock += juce::roundToInt (get (param (rig.proc, ZwParams::xClock))) == 4 ? 1 : 0;
+            learning += rig.proc.isLearning() ? 1 : 0;
             const int n = pick (0, 20) == 0 ? pick (0, 2) : pick (1, 4096);
             juce::MidiBuffer in;
             if (pick (0, 100) == 0)
@@ -404,6 +433,8 @@ static void testFuzz (unsigned seed)
         CHECK (rig.doubleOns == 0, "run %d: %d note-ons on a sounding note", run, rig.doubleOns);
     }
     CHECK (notes > 5000, "the fuzz played %lld notes", notes);
+    CHECK (inNotes > 5000 && yourClock > 5000 && learning > 2000, "new modes barely tested: %d, %d, %d", inNotes, yourClock, learning);
+    std::printf ("  blocks with Input Notes %d, Your Notes clock %d, Learn %d\n", inNotes, yourClock, learning);
     std::printf ("stuck-note fuzz (seed %u): %d blocks, %lld notes, none stuck\n", seed, blocks, notes);
 }
 
@@ -414,6 +445,62 @@ static std::vector<int> pitchesOn (const std::vector<Out>& v, int channel)
     std::vector<int> r;
     for (auto& o : v) if (o.m.isNoteOn() && o.m.getChannel() == channel) r.push_back (o.m.getNoteNumber());
     return r;
+}
+
+static void testLearn()
+{
+    Rig a;
+    auto* scale = param (a.proc, ZwParams::scale);
+    const auto chosen = [&] { return juce::roundToInt (get (scale)); };
+    // From a factory scale: the first empty slot, and Scale moves to it.
+    teach (a, kChord);
+    CHECK (chosen() == zwerven::kFirstLearnedScale && a.proc.savedLearned (0).numDegrees == 3, "first Learn: scale %d, %d notes",
+           chosen(), a.proc.savedLearned (0).numDegrees);
+    set (a.proc, ZwParams::scale, 0);
+    teach (a, { 62, 65, 69, 62 });
+    CHECK (chosen() == zwerven::kFirstLearnedScale + 1 && a.proc.savedLearned (1).numDegrees == 3, "second Learn goes to slot 2");
+    // With a Learned slot shown: that one is overwritten.
+    teach (a, { 61, 68 });
+    CHECK (chosen() == zwerven::kFirstLearnedScale + 1 && a.proc.savedLearned (1).numDegrees == 2, "Learn did not overwrite the shown slot");
+    // One note only: the slot stays.
+    teach (a, { 70, 70, 82 });
+    CHECK (a.proc.savedLearned (1).numDegrees == 2, "one note replaced a scale");
+    // All four full: slot 1.
+    for (int i = 2; i < 4; ++i) { set (a.proc, ZwParams::scale, (float) (zwerven::kFirstLearnedScale + i)); teach (a, { 60, 66 }); }
+    set (a.proc, ZwParams::scale, 3);
+    teach (a, { 60, 63, 67, 70, 60 });
+    CHECK (chosen() == zwerven::kFirstLearnedScale && a.proc.savedLearned (0).numDegrees == 4, "all full: slot 1 expected");
+
+    // Saved with the project, exactly; the loaded project plays the same.
+    set (a.proc, ZwParams::xSteps, 0.7f);
+    juce::MemoryBlock mb;
+    a.proc.getStateInformation (mb);
+    Rig b;
+    b.proc.setStateInformation (mb.getData(), (int) mb.getSize());
+    Rig c;                                    // the same, but with its slots taught something else first
+    teach (c, { 61, 63 });
+    c.proc.setStateInformation (mb.getData(), (int) mb.getSize());
+    c.head.ppq = 0.0;
+    b.run (256); c.run (256);
+    for (int i = 0; i < 4; ++i)
+        for (Rig* r : { &b, &c })
+        {
+            const auto x = a.proc.savedLearned (i), y = r->proc.savedLearned (i);
+            CHECK (x.numDegrees == y.numDegrees && std::memcmp (x.voltage, y.voltage, sizeof (x.voltage)) == 0
+                       && std::memcmp (x.weight, y.weight, sizeof (x.weight)) == 0, "slot %d after reload", i + 1);
+        }
+    const auto played = pitchesOn (b.play (96000 * 3), 1);
+    CHECK (played.size() > 10, "nothing played");
+    for (int n : played) CHECK (n % 12 == 0 || n % 12 == 3 || n % 12 == 7 || n % 12 == 10, "note %d is not in the learned scale", n);
+    // Loading a project made before Learn existed empties the slots.
+    Rig d;
+    juce::MemoryBlock fresh;
+    Rig e;
+    e.proc.getStateInformation (fresh);
+    teach (d, kChord);
+    d.proc.setStateInformation (fresh.getData(), (int) fresh.getSize());
+    d.run (256);
+    CHECK (d.proc.savedLearned (0).numDegrees == 0, "slot kept from the old project");
 }
 
 static void testState()
@@ -489,7 +576,8 @@ struct Shown
     ~Shown() { if (ed != nullptr) rig.proc.editorBeingDeleted (ed.get()); }
 };
 
-static const char* const kScenes[] = { "1-stopped", "2-playing", "3-deja-vu-drums", "4-free-everything-on", "5-extremes" };
+static const char* const kScenes[] = { "1-stopped", "2-playing", "3-deja-vu-drums", "4-free-everything-on", "5-extremes",
+                                       "6-your-notes", "7-learn", "8-learned-scale" };
 static void arrange (Shown& s, int scene)
 {
     auto& p = s.rig.proc;
@@ -511,7 +599,29 @@ static void arrange (Shown& s, int scene)
         for (int v = 0; v < 3; ++v) { set (p, voiceOnIds[v], 1); set (p, voiceChannelIds[v], 16); set (p, voiceDrumIds[v], 127); }
         set (p, cycle, 1); set (p, model, 3); set (p, range, 0); set (p, rate, 0.0f); set (p, xSpread, 1.0f); set (p, ySteps, 1.0f);
     }
+    if (scene == 5)
+    {
+        set (p, xInput, 1); set (p, xClock, 4); set (p, voiceOnIds[1], 1); set (p, xBias, 1.0f); set (p, xSpread, 1.0f);
+        set (p, xMode, 0);
+    }
+    if (scene == 7)
+    {
+        teach (s.rig, kChord);
+        set (p, xInput, 1); set (p, xMode, 1); set (p, xBias, 0.0f); set (p, xSpread, 0.35f); set (p, xSteps, 0.9f);
+    }
     if (scene >= 1) s.rig.play (96000 * 2 + 9000);
+    if (scene == 5 || scene == 7)
+    {
+        sendKey (s.rig, 67, true);
+        s.rig.play (48000);
+        sendKey (s.rig, 67, false);
+    }
+    if (scene == 6)
+    {
+        p.setLearning (true);
+        s.rig.run (256);
+        for (int k = 0; k < 14; ++k) { sendKey (s.rig, 60 + k % 5, true); sendKey (s.rig, 60 + k % 5, false); }
+    }
 }
 
 static std::vector<ZwStyle::TextBox> collectTexts (ZwervenPanel& panel)
@@ -597,11 +707,39 @@ static void testPanel()
             for (auto* c : controls) found = found || c->getComponentID() == p->paramID;
             CHECK (found, "%s has no control on the panel", p->paramID.toRawUTF8());
         }
-        // milestone 2: dimmed
-        CHECK (s.panel->isDimmed ("learn"), "Learn is not dimmed");
+        CHECK (! s.panel->isDimmed ("learn") && ! s.panel->isDimmed (ZwParams::xRange), "Learn or X Range dimmed");
         // the drum note menus do nothing while the voices play pitches
         CHECK (s.panel->isDimmed (ZwParams::voiceDrumIds[0]) && s.panel->isDimmed (ZwParams::voiceChannelIds[1]), "dimming");
         CHECK (! s.panel->isDimmed (ZwParams::voiceChannelIds[0]) && ! s.panel->isDimmed (ZwParams::scale), "not dimmed");
+    }
+
+    // ---- your notes: what changes on the panel
+    {
+        Shown s;
+        arrange (s, 5);
+        s.open();
+        CHECK (s.panel->isDimmed (ZwParams::xRange), "X Range is not dimmed with your notes as source");
+        CHECK (s.panel->valueText (ZwParams::xSpread).endsWith ("2 oct"), "spread: %s", s.panel->valueText (ZwParams::xSpread).toRawUTF8());
+        CHECK (s.panel->valueText (ZwParams::xBias) == "+24 semitones", "bias: %s", s.panel->valueText (ZwParams::xBias).toRawUTF8());
+        for (auto* c : s.panel->getChildren())
+            if (auto* box = dynamic_cast<juce::ComboBox*> (c))
+                for (int i = 0; i < box->getNumItems(); ++i)
+                    CHECK (! box->getItemText (i).contains ("M2") && box->isItemEnabled (box->getItemId (i)), "menu entry %s",
+                           box->getItemText (i).toRawUTF8());
+    }
+    {
+        Shown s;
+        arrange (s, 6);
+        s.open();
+        for (const auto& t : collectTexts (*s.panel))
+        {
+            CHECK (! t.text.contains ("M2"), "\"%s\" on the panel", t.text.toRawUTF8());
+        }
+        auto* button = dynamic_cast<juce::TextButton*> (s.panel->findChildWithID ("learn"));
+        CHECK (button != nullptr && button->getButtonText() == juce::String::fromUTF8 ("LEARN \xc2\xb7 14"), "learn button: %s",
+               button != nullptr ? button->getButtonText().toRawUTF8() : "none");
+        button->onClick();
+        CHECK (! s.rig.proc.isLearning() && button->getButtonText() == "LEARN", "a second press does not stop Learn");
     }
 
     // ---- texts, in every scene
@@ -783,6 +921,7 @@ int main (int argc, char** argv)
     testMidiPath();
     testFuzz (12345);
     testState();
+    testLearn();
     testPanel();
     std::printf ("plugin checks: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

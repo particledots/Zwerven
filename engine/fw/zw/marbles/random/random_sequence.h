@@ -240,6 +240,10 @@ class RandomSequence {
     float loop[kDejaVuBufferSize];
     int loop_write_head;
   };
+  // Zwerven: has the history an entry this many clocks back? (The shift register is empty after a restart.)
+  inline bool HasHistory(int shift) const {
+    return history_[(record_head_ + 2 * kHistoryBufferSize - 1 - shift) % kHistoryBufferSize] != 0.0f;
+  }
   inline void SaveLoop(LoopState* state) const {
     std::copy(&loop_[0], &loop_[kDejaVuBufferSize], &state->loop[0]);
     state->loop_write_head = loop_write_head_;

@@ -90,6 +90,22 @@ void ZwervenAudioProcessor::process (juce::MidiBuffer& midi, int numSamples, boo
             engine.setCapturedLoop (false, incomingLoop[1]);
             incomingPending = false;
         }
+        if (lock.isLocked() && incomingLearnedPending)
+        {
+            engine.cancelLearn();
+            for (int i = 0; i < zwerven::kNumLearnedScales; ++i)
+                engine.setLearnedScale (i, incomingLearned[i]);
+            incomingLearnedPending = false;
+        }
+    }
+
+    {   // Learn on / off, as the button asks
+        const int want = learnWanted.load();
+        if (want != engine.learningSlot())
+        {
+            if (engine.learningSlot() >= 0) engine.stopLearn();
+            if (want >= 0) engine.startLearn (want);
+        }
     }
 
     int nIn = 0;
@@ -141,6 +157,9 @@ void ZwervenAudioProcessor::process (juce::MidiBuffer& midi, int numSamples, boo
         {
             publishedLoop[0] = engine.capturedLoop (true);
             publishedLoop[1] = engine.capturedLoop (false);
+            if (! incomingLearnedPending)
+                for (int i = 0; i < zwerven::kNumLearnedScales; ++i)
+                    publishedLearned[i] = engine.learnedScale (i);
         }
     }
 }
@@ -151,9 +170,35 @@ zwerven::LoopSnapshot ZwervenAudioProcessor::savedLoop (bool tSection) const
     return incomingPending ? incomingLoop[tSection ? 0 : 1] : publishedLoop[tSection ? 0 : 1];
 }
 
+zwerven::ScaleData ZwervenAudioProcessor::savedLearned (int slot) const
+{
+    const juce::SpinLock::ScopedLockType lock (loopLock);
+    const int i = juce::jlimit (0, zwerven::kNumLearnedScales - 1, slot);
+    return incomingLearnedPending ? incomingLearned[i] : publishedLearned[i];
+}
+
+void ZwervenAudioProcessor::setLearning (bool on)
+{
+    if (! on) { learnWanted = -1; return; }
+    if (isLearning()) return;
+    auto* scale = apvts.getParameter (ZwParams::scale);
+    const int chosen = juce::roundToInt (scale->convertFrom0to1 (scale->getValue()));
+    int slot = chosen - zwerven::kFirstLearnedScale;
+    if (slot < 0)
+    {
+        slot = 0;
+        for (int i = zwerven::kNumLearnedScales - 1; i >= 0; --i)
+            if (savedLearned (i).numDegrees == 0) slot = i;
+        scale->beginChangeGesture();
+        scale->setValueNotifyingHost (scale->convertTo0to1 ((float) (zwerven::kFirstLearnedScale + slot)));
+        scale->endChangeGesture();
+    }
+    learnWanted = slot;
+}
+
 // ------------------------------------------------------------------------------------------------ saved state
-// The controls, the zoom, and the locked Deja Vu loops (each value as the 8 hex digits of its float, so it comes back
-// exactly).
+// The controls, the zoom, the locked Deja Vu loops (each value as the 8 hex digits of its float, so it comes back
+// exactly) and the 4 Learned scales (properties learned1..learned4, empty = not learned).
 
 namespace
 {
@@ -199,6 +244,53 @@ namespace
         s.valid = true;
         return s;
     }
+
+    juce::String hex8 (float f)
+    {
+        uint32_t bits;
+        std::memcpy (&bits, &f, 4);
+        return juce::String::toHexString ((juce::int64) bits).paddedLeft ('0', 8);
+    }
+    float floatFromHex (const juce::String& s)
+    {
+        const uint32_t bits = (uint32_t) s.getHexValue64();
+        float f;
+        std::memcpy (&f, &bits, 4);
+        return f;
+    }
+
+    // base interval, then for each note its voltage and weight: 8 + n * (8 + 2) hex digits
+    juce::String scaleToText (const zwerven::ScaleData& s)
+    {
+        if (s.numDegrees <= 0) return {};
+        juce::String t = hex8 (s.baseInterval);
+        for (int i = 0; i < s.numDegrees; ++i)
+            t << hex8 (s.voltage[i]) << juce::String::toHexString (s.weight[i]).paddedLeft ('0', 2);
+        return t;
+    }
+
+    zwerven::ScaleData scaleFromText (const juce::String& t)
+    {
+        const zwerven::ScaleData empty;
+        const int n = (t.length() - 8) / 10;
+        if (t.length() < 8 + 2 * 10 || (t.length() - 8) % 10 != 0 || n > zwerven::kMaxScaleDegrees
+            || ! t.containsOnly ("0123456789abcdefABCDEF"))
+            return empty;
+        zwerven::ScaleData s;
+        s.baseInterval = floatFromHex (t.substring (0, 8));
+        s.numDegrees = n;
+        for (int i = 0; i < n; ++i)
+        {
+            s.voltage[i] = floatFromHex (t.substring (8 + i * 10, 16 + i * 10));
+            s.weight[i] = t.substring (16 + i * 10, 18 + i * 10).getHexValue32();
+            // as the recorder makes them: one octave, rising
+            if (! std::isfinite (s.voltage[i]) || s.voltage[i] < -0.1f || s.voltage[i] > 1.1f
+                || (i > 0 && s.voltage[i] < s.voltage[i - 1]))
+                return empty;
+        }
+        if (! (s.baseInterval > 0.5f && s.baseInterval < 2.0f)) return empty;
+        return s;
+    }
 }
 
 void ZwervenAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
@@ -207,6 +299,8 @@ void ZwervenAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
     state.setProperty ("zoom", zoom.load(), nullptr);
     state.setProperty ("tLoop", loopToText (savedLoop (true)), nullptr);
     state.setProperty ("xLoop", loopToText (savedLoop (false)), nullptr);
+    for (int i = 0; i < zwerven::kNumLearnedScales; ++i)
+        state.setProperty ("learned" + juce::String (i + 1), scaleToText (savedLearned (i)), nullptr);
     if (auto xml = state.createXml())
     {
         xml->setAttribute ("pluginVersion", JucePlugin_VersionString);
@@ -226,9 +320,15 @@ void ZwervenAudioProcessor::setStateInformation (const void* data, int sizeInByt
                 incomingLoop[0] = loopFromText (tree["tLoop"].toString());
                 incomingLoop[1] = loopFromText (tree["xLoop"].toString());
                 incomingPending = true;
+                for (int i = 0; i < zwerven::kNumLearnedScales; ++i)
+                    incomingLearned[i] = scaleFromText (tree["learned" + juce::String (i + 1)].toString());
+                incomingLearnedPending = true;
+                learnWanted = -1;
             }
             tree.removeProperty ("tLoop", nullptr);
             tree.removeProperty ("xLoop", nullptr);
+            for (int i = 0; i < zwerven::kNumLearnedScales; ++i)
+                tree.removeProperty ("learned" + juce::String (i + 1), nullptr);
             apvts.replaceState (tree);
         }
 }
