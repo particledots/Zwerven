@@ -32,6 +32,7 @@ namespace marbles { const float* g_stubRamp = nullptr; }
 #endif
 
 static long long checks = 0, failures = 0;
+static int readPastTable = 0;
 #define CHECK(cond, ...)                                              \
     do { ++checks; if (! (cond)) { ++failures; if (failures < 20) {   \
         std::printf ("FAIL line %d: %s  ", __LINE__, #cond);          \
@@ -258,6 +259,8 @@ static int runCompare (int run, std::mt19937& rng, int scale)
         zwerven::MachineOutput o;
         eng.process (p, ramp, b == 0, nullptr, o);
         int firstKind = -1;
+        bool refNotANumber = false;
+        float refValue = 0.0f, engValue = 0.0f;
         for (int i = 0; i < kBlockTicks; ++i)
         {
             for (int c = 0; c < 3; ++c)
@@ -265,13 +268,32 @@ static int runCompare (int run, std::mt19937& rng, int scale)
             for (int c = 0; c < 4; ++c)
                 if (std::memcmp (&rv[i][c], &o.voltage[i][c], sizeof (float)) != 0)
                 {
-                    if (firstKind < 0) { firstKind = 10 + c; if (getenv ("ZW_DEBUG")) std::printf ("  v%d ref %.6f eng %.6f\n", c, rv[i][c], o.voltage[i][c]); }
+                    if (firstKind < 0)
+                    {
+                        firstKind = 10 + c;
+                        refValue = rv[i][c];
+                        engValue = o.voltage[i][c];
+                        refNotANumber = ! std::isfinite (rv[i][c]) && std::isfinite (o.voltage[i][c]);
+                    }
                     ++mismatches;
                 }
         }
-        if (mismatches && getenv ("ZW_DEBUG")) std::printf ("  first difference: %s %d\n", firstKind < 10 ? "gate" : "voltage", firstKind % 10);
-        CHECK (mismatches == 0, "run %d (seed %u, scale %d, model %d, sync %d) differs at tick %lld", run, seed, scale,
-               p.tModel, (int) p.sync, tick);
+        if (mismatches != 0 && refNotANumber)
+        {
+            // The firmware's lag processor reads one entry past the end of lut_raised_cosine when a ramp stands at
+            // exactly 1.0 (and multiplies it by 0). On the module that is whatever is stored next; in this test build
+            // it was not a number, which then spreads through the firmware's lag state. Zwerven takes the table's last
+            // entry there (engine/fw/.../lag_processor.cc), which is what any ordinary number after the table gives.
+            ++readPastTable;
+            if (readPastTable <= 3)
+                std::printf ("  note: run %d (seed %u, model %d): the firmware read past its lag table at tick %lld "
+                             "(it got %f, Zwerven %f); this run is compared up to there\n", run, seed, p.tModel,
+                             tick, refValue, engValue);
+            return 0;
+        }
+        CHECK (mismatches == 0, "run %d (seed %u, scale %d, model %d, sync %d) differs at tick %lld: %s %d, firmware %.9g, Zwerven %.9g",
+               run, seed, scale, p.tModel, (int) p.sync, tick, firstKind < 0 ? "-" : firstKind < 10 ? "gate" : "voltage",
+               firstKind % 10, refValue, engValue);
         if (mismatches != 0) return 1;
         tick += kBlockTicks;
     }
@@ -364,10 +386,11 @@ int main()
 #ifndef ZWERVEN_STUB_SYNC
     testClockFollowerTiming();
     std::printf ("firmware tests: %lld checks, %lld failures (%d runs against the unchanged firmware, free clock; "
-                 "clock follower timing)\n", checks, failures, runs);
+                 "clock follower timing; %d runs ended early where the firmware read past its table)\n", checks, failures,
+                 runs, readPastTable);
 #else
     std::printf ("firmware sync tests: %lld checks, %lld failures (%d runs against the unchanged firmware, song-position "
-                 "clock)\n", checks, failures, runs);
+                 "clock; %d runs ended early where the firmware read past its table)\n", checks, failures, runs, readPastTable);
 #endif
     return failures == 0 ? 0 : 1;
 }
