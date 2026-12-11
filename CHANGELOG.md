@@ -12,4 +12,6 @@
   channel 6, with the Zwerven Mapper for Scripter.
 - The complete control list (46 controls, including milestone 2's, dimmed). Panel in the gold sections look, Zoom 75
   to 200 %.
-- Not yet tested in Logic.
+- Tested in Logic on 2026-12-11 (Bryn: "everything works as described"; install, panel, default melody, same start on
+  every play, locked loop kept across stop and save/reopen, Cycle Repeat and Evolve, nothing left sounding after Stop
+  or bypass, Zoom). CI run 48778109548: every job green.

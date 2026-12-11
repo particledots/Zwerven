@@ -9,7 +9,18 @@ It is a port of the open-source firmware of **Mutable Instruments Marbles**, a r
 Gillet"). **The code has been changed** (see "What was changed"). Zwerven is **not affiliated with Mutable
 Instruments** and does not use their names, logo or artwork.
 
-Status: **version 0.1.0 (milestone 1 of 2), built and checked by GitHub Actions; not yet tested in Logic.**
+Status: **version 0.1.0 (milestone 1 of 2) is finished: tested in Logic on 2026-12-11.** Milestone 2 (notes in) is next.
+
+Milestone 1 test result (Bryn, 2026-12-11; the test list asked for both Macs, the M4 Mac mini with Logic 11.2.2 and the
+Intel Mac with Logic 10.7.8): "everything works as described". The eight steps: installs and loads in a MIDI FX slot
+with the panel as approved; an eighth-note melody from bar 1 with the lamps, the last 16 ticks and the note names
+moving; the same start of the melody on every play from bar 1; X Deja Vu Lock with a 4-step loop plays a repeating
+figure that comes back the same after stop and after saving, closing and reopening the project; Cycle Repeat gives the
+same pass every time and Evolve changing passes; nothing keeps sounding after Stop or bypass; Zoom 150 % and back.
+CI (run 48778109548): engine tests 3,395 checks; firmware comparison 4,882,796 checks (816 runs, free clock) and
+2,413,246 checks (408 runs, song-position clock), 0 failures, also on Apple silicon; mapper tests 14,070 checks; engine
+CPU 0.28 % of one core (limit 1 %); plugin-layer check 170,349 checks, 0 failures; auval succeeded (aumi Zwrv Pdot);
+pluginval level 5 passed (AU and VST3).
 
 ## The licence in plain words
 
